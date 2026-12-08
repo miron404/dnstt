@@ -21,6 +21,7 @@ type udpSessionStats struct {
 	kcpSentBytes     atomic.Uint64
 	kcpReceivedBytes atomic.Uint64
 	deferredPolls    atomic.Uint64
+	pacedPollDeferrals atomic.Uint64
 }
 
 func (s *udpSessionStats) recordSend(packetLen, written int, err error) {
@@ -46,10 +47,10 @@ func (c *DNSPacketConn) logUDPStats() {
 	_ = c.Close()
 	c.workers.Wait()
 	s := c.stats
-	log.Printf("udp-stats duration=%s data_queries=%d empty_queries=%d write_errors=%d query_wire_bytes=%d replies=%d reply_wire_bytes=%d parse_errors=%d no_packet_replies=%d kcp_sent_bytes=%d kcp_received_bytes=%d deferred_poll_checks=%d",
+	log.Printf("udp-stats duration=%s data_queries=%d empty_queries=%d write_errors=%d query_wire_bytes=%d replies=%d reply_wire_bytes=%d parse_errors=%d no_packet_replies=%d kcp_sent_bytes=%d kcp_received_bytes=%d deferred_poll_checks=%d paced_poll_deferrals=%d",
 		time.Since(s.started).Round(time.Millisecond), s.dataQueries.Load(), s.emptyQueries.Load(), s.writeErrors.Load(),
 		s.queryWireBytes.Load(), s.replies.Load(), s.replyWireBytes.Load(), s.parseErrors.Load(), s.noPacketReplies.Load(),
-		s.kcpSentBytes.Load(), s.kcpReceivedBytes.Load(), s.deferredPolls.Load())
+		s.kcpSentBytes.Load(), s.kcpReceivedBytes.Load(), s.deferredPolls.Load(), s.pacedPollDeferrals.Load())
 	if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 		for i, p := range multi.adaptive.snapshot(time.Now()) {
 			log.Printf("udp-stats resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d data_reply_ewma=%s poll_reply_ewma=%s pacing_qps=%.1f rate_increases=%d rate_decreases=%d",

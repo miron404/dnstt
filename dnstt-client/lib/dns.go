@@ -346,11 +346,11 @@ func chunks(p []byte, n int) [][]byte {
 //  5. Append the domain.
 //
 //     ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq.t.example.com
-func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) error {
+func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) (time.Duration, error) {
 	var decoded []byte
 	{
 		if len(p) >= 224 {
-			return fmt.Errorf("too long")
+			return 0, fmt.Errorf("too long")
 		}
 		var buf bytes.Buffer
 		// ClientID
@@ -377,7 +377,7 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	labels = append(labels, c.domain...)
 	name, err := dns.NewName(labels)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var id uint16
@@ -405,22 +405,30 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	}
 	buf, err := query.WireFormat()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var key resolverQueryKey
 	tracked := false
+	var beforeWrite func()
 	if c.pollWindow != nil {
 		if k, ok := messageQueryKey(query); ok {
 			key = k
-			tracked = c.pollWindow.start(time.Now(), key)
+			beforeWrite = func() { tracked = c.pollWindow.start(time.Now(), key) }
 		}
 	}
 	var written int
+	var retry time.Duration
 	if multi, ok := transport.(*multiUDPConn); ok {
-		written, err = multi.writeDNSQuery(buf, query, len(p) == 0)
+		written, err, retry = multi.writeDNSQuery(buf, query, len(p) == 0, beforeWrite)
 	} else {
+		if beforeWrite != nil {
+			beforeWrite()
+		}
 		written, err = transport.WriteTo(buf, addr)
+	}
+	if retry > 0 {
+		return retry, nil
 	}
 	if c.stats != nil {
 		c.stats.recordSend(len(p), written, err)
@@ -428,7 +436,7 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	if err != nil && tracked {
 		c.pollWindow.finish(key)
 	}
-	return err
+	return 0, err
 }
 
 // sendLoop takes packets that have been written using c.WriteTo, and sends them
@@ -439,6 +447,9 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 	pollTimer := time.NewTimer(schedule.delay)
 	defer pollTimer.Stop()
 	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
+	multi, isMulti := transport.(*multiUDPConn)
+	paced := isMulti && multi.isPaced()
+	var retryPending, retryWasTimer bool
 	for {
 		select {
 		case <-c.Done():
@@ -446,7 +457,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		default:
 		}
 		var p []byte
-		pollTimerExpired := false
+		timerFired := false
 		// Prioritize sending an actual data packet from outgoing. Only
 		// consider a poll when outgoing is empty.
 		select {
@@ -458,10 +469,13 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			case p = <-outgoing:
 			case <-c.pollChan:
 			case <-pollTimer.C:
-				pollTimerExpired = true
+				timerFired = true
 			}
 		}
 
+		// A deferred reactive poll is not a timer-driven idle poll.
+		pollTimerExpired := timerFired && (!retryPending || retryWasTimer)
+		retryPending = false
 		if len(p) > 0 {
 			// A data-carrying packet displaces one pending poll
 			// opportunity, if any.
@@ -482,14 +496,16 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 				continue
 			}
 		}
-		if !pollTimerExpired && !pollTimer.Stop() {
+		if !timerFired && !pollTimer.Stop() {
 			// A legacy asynchronous timer may have a buffered tick.
 			select {
 			case <-pollTimer.C:
 			default:
 			}
 		}
-		pollTimer.Reset(schedule.next(time.Now(), pollTimerExpired))
+		if !paced {
+			pollTimer.Reset(schedule.next(time.Now(), pollTimerExpired))
+		}
 
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
@@ -499,7 +515,22 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			return nil
 		default:
 		}
-		err := c.send(transport, p, addr)
+		retry, err := c.send(transport, p, addr)
+		if retry > 0 {
+			// Don't hold the send loop waiting for an empty poll.
+			// KCP packets may use the next query opportunity instead.
+			retryPending, retryWasTimer = true, pollTimerExpired
+			if c.stats != nil {
+				c.stats.pacedPollDeferrals.Add(1)
+			}
+			pollTimer.Reset(retry)
+			continue
+		}
+		if paced {
+			// The idle clock starts at the actual send, not before a
+			// potentially long wait for a pacing token.
+			pollTimer.Reset(schedule.next(time.Now(), pollTimerExpired))
+		}
 		if err != nil {
 			select {
 			case <-c.Done():

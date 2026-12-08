@@ -6,6 +6,9 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"www.bamsoftware.com/git/dnstt.git/dns"
+	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
 )
 
 func TestResolverRates(t *testing.T) {
@@ -85,5 +88,55 @@ func TestResolverPacingCloseInterruptsWait(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("paced write did not stop on close")
+	}
+}
+
+func TestPacedEmptyPollYieldsToData(t *testing.T) {
+	resolver := listenUDPTest(t)
+	c, err := newPacedUDPConn(resolver.LocalAddr().String(), "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// Exhaust the initial token and drain the datagram.
+	if _, err := c.WriteTo([]byte{1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	if _, _, err := resolver.ReadFromUDP(buf); err != nil {
+		t.Fatal(err)
+	}
+	domain, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := turbotunnel.DummyAddr{}
+	conn := newDNSPacketConn(c, peer, domain, PollInFlight, true)
+	defer conn.Close()
+	conn.pollChan <- struct{}{}
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for conn.stats.pacedPollDeferrals.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if conn.stats.pacedPollDeferrals.Load() == 0 {
+		t.Fatal("empty poll did not yield while pacing budget was exhausted")
+	}
+	if conn.pollWindow.deferFor(time.Now()) != 0 {
+		t.Fatal("unsent poll was registered as in flight")
+	}
+	// A data packet arriving while the poll waits gets the next token.
+	if _, err := conn.WriteTo(make([]byte, 64), peer); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := resolver.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := dns.MessageFromWireFormat(buf[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Question) != 1 || len(msg.Question[0].Name[0]) != 63 {
+		t.Fatalf("empty poll took the next pacing token: %v", msg.Question)
 	}
 }

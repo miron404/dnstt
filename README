@@ -79,7 +79,10 @@ UDP resolver list. Rates are integers from 1 to 10000. No rate limit is
 applied without this option. Each path allows a small burst of at most
 eight queries; selection considers paths with available tokens. If no
 eligible path has budget, the DNS sender waits, without reserving a
-pending transaction. Closing the socket interrupts that wait.
+pending transaction. Closing the socket interrupts that wait. Empty polls
+that would need to wait are deferred, so an arriving KCP packet can use
+the next available token. The polling timer and in-flight observations
+are measured from the actual send rather than from queueing.
 
 This is an experimental manually configured ceiling, not automatic
 congestion control. Too small a budget can increase latency, fill the

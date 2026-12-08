@@ -127,42 +127,60 @@ func (c *multiUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 		return c.WriteToUDPAddrPort(p, c.resolvers[i])
 	}
 	key, valid := resolverDNSKey(p, false)
-	return c.writeTracked(p, key, valid, false)
+	n, err, _ := c.writeTracked(p, key, valid, false, nil, false)
+	return n, err
 }
 
 // writeDNSQuery receives metadata already available at the DNS encoding
 // layer, avoiding an extra wire parse on the managed PT send path.
-func (c *multiUDPConn) writeDNSQuery(p []byte, query *dns.Message, poll bool) (int, error) {
-	if c.adaptive == nil {
-		return c.WriteTo(p, nil)
-	}
-	key, valid := messageQueryKey(query)
-	return c.writeTracked(p, key, valid, poll)
+func (c *multiUDPConn) isPaced() bool {
+	return c.adaptive != nil && len(c.adaptive.pacing) != 0
 }
 
-func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll bool) (int, error) {
+// An empty DNS poll may be deferred without blocking the DNS send loop.
+// The caller retries it when the budget is available or replaces it with
+// a KCP packet. beforeWrite records the actual send, not time spent pacing.
+func (c *multiUDPConn) writeDNSQuery(p []byte, query *dns.Message, poll bool, beforeWrite func()) (int, error, time.Duration) {
+	if c.adaptive == nil {
+		if beforeWrite != nil {
+			beforeWrite()
+		}
+		n, err := c.WriteTo(p, nil)
+		return n, err, 0
+	}
+	key, valid := messageQueryKey(query)
+	return c.writeTracked(p, key, valid, poll, beforeWrite, poll && c.isPaced())
+}
+
+func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll bool, beforeWrite func(), canDefer bool) (int, error, time.Duration) {
 	for {
 		select {
 		case <-c.closed:
-			return 0, net.ErrClosed
+			return 0, net.ErrClosed, 0
 		default:
 		}
 		i, tracked, wait := c.adaptive.tryStart(time.Now(), key, valid, poll)
 		if wait > 0 {
+			if canDefer {
+				return 0, nil, wait
+			}
 			timer := time.NewTimer(wait)
 			select {
 			case <-c.closed:
 				timer.Stop()
-				return 0, net.ErrClosed
+				return 0, net.ErrClosed, 0
 			case <-timer.C:
 			}
 			continue
+		}
+		if beforeWrite != nil {
+			beforeWrite()
 		}
 		n, err := c.WriteToUDPAddrPort(p, c.resolvers[i])
 		if err != nil && tracked {
 			c.adaptive.finish(time.Now(), i, key, false)
 		}
-		return n, err
+		return n, err, 0
 	}
 }
 
