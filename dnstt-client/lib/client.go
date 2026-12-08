@@ -150,6 +150,7 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			var remoteAddr net.Addr
 			var pconn net.PacketConn
 			var err error
+			pollMode := PollLegacy
 
 			if arg, ok := local.Req.Args.Get("doh"); ok {
 				remoteAddr = turbotunnel.DummyAddr{}
@@ -181,6 +182,14 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				pconn, err = NewTLSPacketConn(arg, dialTLSContext)
 
 			} else if arg, ok := local.Req.Args.Get("udp"); ok {
+				if value, ok := local.Req.Args.Get("poll"); ok {
+					pollMode, err = ParsePollMode(value)
+					if err != nil {
+						log.Printf("poll option: %v", err)
+						_ = local.Reject()
+						return
+					}
+				}
 				if strings.Contains(arg, ",") {
 					remoteAddr = turbotunnel.DummyAddr{}
 					pconn, err = newMultiUDPConn(arg)
@@ -247,7 +256,7 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			}
 			log.Printf("effective MTU %d", mtu)
 
-			dnsConn := NewDNSPacketConn(pconn, remoteAddr, domain)
+			dnsConn := NewDNSPacketConnWithPolling(pconn, remoteAddr, domain, pollMode)
 			pconn = dnsConn
 
 			// Capture immutable connections. Stop the watcher when this

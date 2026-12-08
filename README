@@ -28,6 +28,22 @@ resolver may reduce throughput, and using multiple resolvers exposes
 plaintext DNS metadata to each of them. The server and tunnel wire
 format are unchanged.
 
+## UDP polling profiles (managed PT)
+
+The optional bridge argument `poll=legacy|warm|responsive` selects an idle
+poll schedule. It does not change the DNSTT protocol, KCP configuration,
+or data-triggered polling. With no option the original behavior is used.
+
+* `legacy`: exponential backoff from 500 ms to 10 seconds.
+* `warm`: cap timer-driven polls at 1 second for 10 seconds after actual
+  data or a data-triggered poll, then return to the original backoff.
+* `responsive`: always cap timer-driven polls at 1 second.
+
+These are experimental alternatives for interactive workloads, not
+throughput promises. Lower idle gaps consume more queries and may worsen
+performance on rate-limited resolvers; select deliberately. Only UDP is
+affected by this bridge argument.
+
 ## Original README
 
 Userspace DNS tunnel with support for DoH and DoT

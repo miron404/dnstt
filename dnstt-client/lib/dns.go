@@ -67,6 +67,7 @@ type DNSPacketConn struct {
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
 	pollChan chan struct{}
+	pollMode PollMode
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -78,6 +79,12 @@ type DNSPacketConn struct {
 // messages encoded by DNSPacketConn. addr is the address to be passed to
 // transport.WriteTo whenever a message needs to be sent.
 func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name) *DNSPacketConn {
+	return NewDNSPacketConnWithPolling(transport, addr, domain, PollLegacy)
+}
+
+// NewDNSPacketConnWithPolling selects a client-side polling schedule without
+// changing the DNS wire format or requiring an updated server.
+func NewDNSPacketConnWithPolling(transport net.PacketConn, addr net.Addr, domain dns.Name, mode PollMode) *DNSPacketConn {
 	// Generate a new random ClientID.
 	clientID := turbotunnel.NewClientID()
 	c := &DNSPacketConn{
@@ -85,6 +92,7 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name) 
 		transport:       transport,
 		domain:          domain,
 		pollChan:        make(chan struct{}, pollLimit),
+		pollMode:        mode,
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0),
 	}
 	c.workers.Add(2)
@@ -370,8 +378,8 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 // on the network using send. It also does polling with empty packets when
 // requested by pollChan or after a timeout.
 func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error {
-	pollDelay := initPollDelay
-	pollTimer := time.NewTimer(pollDelay)
+	schedule := newPollSchedule(c.pollMode, time.Now())
+	pollTimer := time.NewTimer(schedule.delay)
 	defer pollTimer.Stop()
 	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
 	for {
@@ -406,29 +414,14 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			}
 		}
 
-		if pollTimerExpired {
-			// We're polling because it's been a while since we last
-			// polled. Increase the poll delay.
-			pollDelay = time.Duration(float64(pollDelay) * pollDelayMultiplier)
-			if pollDelay > maxPollDelay {
-				pollDelay = maxPollDelay
+		if !pollTimerExpired && !pollTimer.Stop() {
+			// A legacy asynchronous timer may have a buffered tick.
+			select {
+			case <-pollTimer.C:
+			default:
 			}
-		} else {
-			// We're sending an actual data packet, or we're polling
-			// in response to a received packet. Reset the poll
-			// delay to initial.
-			if !pollTimer.Stop() {
-				// Go 1.23+ timers are synchronous by default. A blocking
-				// drain after Stop can deadlock; legacy timers may have
-				// a buffered tick, so drain only when one is available.
-				select {
-				case <-pollTimer.C:
-				default:
-				}
-			}
-			pollDelay = initPollDelay
 		}
-		pollTimer.Reset(pollDelay)
+		pollTimer.Reset(schedule.next(time.Now(), pollTimerExpired))
 
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
