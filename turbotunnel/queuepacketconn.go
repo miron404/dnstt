@@ -40,6 +40,8 @@ type QueuePacketConn struct {
 	closed    chan struct{}
 	// What error to return when the QueuePacketConn is closed.
 	err atomic.Value
+	incomingDropped atomic.Uint64
+	outgoingDropped atomic.Uint64
 }
 
 // NewQueuePacketConn makes a new QueuePacketConn, set to track recent peers
@@ -69,6 +71,7 @@ func (c *QueuePacketConn) QueueIncoming(p []byte, addr net.Addr) {
 	case c.recvQueue <- taggedPacket{buf, addr}:
 	default:
 		// Drop the incoming packet if the receive queue is full.
+		c.incomingDropped.Add(1)
 	}
 }
 
@@ -119,8 +122,16 @@ func (c *QueuePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	// Copy the slice so that the caller may reuse it.
 	buf := make([]byte, len(p))
 	copy(buf, p)
-	c.remotes.enqueue(addr, buf)
+	if !c.remotes.enqueue(addr, buf) {
+		c.outgoingDropped.Add(1)
+	}
 	return len(buf), nil
+}
+
+// QueueDrops reports packets discarded because the local incoming or
+// outgoing queue was full. It excludes network loss and shutdown.
+func (c *QueuePacketConn) QueueDrops() (incoming, outgoing uint64) {
+	return c.incomingDropped.Load(), c.outgoingDropped.Load()
 }
 
 // closeWithError unblocks pending operations and makes future operations fail

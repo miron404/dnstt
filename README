@@ -125,6 +125,11 @@ checks. Adaptive selection additionally reports each configured resolver
 by its one-based index, not its address, including matched outcomes,
 feedback timeouts, pending observations and separate latency estimates.
 
+Local queue overflow counters distinguish dropped KCP packets inside the
+client from DNS/network losses. Pacing diagnostics additionally report the
+number of sends that waited for a token, their total wait and longest wait
+(excluding deferred empty polls and sends canceled by shutdown).
+
 These counters are for local testing, not remote analytics. KCP packet
 bytes include protocol overhead and retransmissions; they are not Tor
 application goodput. The summary itself contains no domain, keys, query

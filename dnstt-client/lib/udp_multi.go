@@ -25,6 +25,9 @@ type multiUDPConn struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 	closeErr  error
+	pacedWaits atomic.Uint64
+	pacedWaitNanos atomic.Uint64
+	pacedMaxWaitNanos atomic.Uint64
 }
 
 func normalizeResolver(addr netip.AddrPort) netip.AddrPort {
@@ -153,6 +156,7 @@ func (c *multiUDPConn) writeDNSQuery(p []byte, query *dns.Message, poll bool, be
 }
 
 func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll bool, beforeWrite func(), canDefer bool) (int, error, time.Duration) {
+	var waitStarted time.Time
 	for {
 		select {
 		case <-c.closed:
@@ -164,6 +168,9 @@ func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll 
 			if canDefer {
 				return 0, nil, wait
 			}
+			if waitStarted.IsZero() {
+				waitStarted = time.Now()
+			}
 			timer := time.NewTimer(wait)
 			select {
 			case <-c.closed:
@@ -172,6 +179,16 @@ func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll 
 			case <-timer.C:
 			}
 			continue
+		}
+		if !waitStarted.IsZero() {
+			elapsed := uint64(time.Since(waitStarted))
+			c.pacedWaits.Add(1)
+			c.pacedWaitNanos.Add(elapsed)
+			for old := c.pacedMaxWaitNanos.Load(); elapsed > old; old = c.pacedMaxWaitNanos.Load() {
+				if c.pacedMaxWaitNanos.CompareAndSwap(old, elapsed) {
+					break
+				}
+			}
 		}
 		if beforeWrite != nil {
 			beforeWrite()

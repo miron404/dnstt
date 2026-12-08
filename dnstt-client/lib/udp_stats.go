@@ -51,7 +51,12 @@ func (c *DNSPacketConn) logUDPStats() {
 		time.Since(s.started).Round(time.Millisecond), s.dataQueries.Load(), s.emptyQueries.Load(), s.writeErrors.Load(),
 		s.queryWireBytes.Load(), s.replies.Load(), s.replyWireBytes.Load(), s.parseErrors.Load(), s.noPacketReplies.Load(),
 		s.kcpSentBytes.Load(), s.kcpReceivedBytes.Load(), s.deferredPolls.Load(), s.pacedPollDeferrals.Load())
+	in, out := c.QueuePacketConn.QueueDrops()
+	log.Printf("udp-stats local_incoming_queue_drops=%d local_outgoing_queue_drops=%d", in, out)
 	if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
+		if multi.isPaced() {
+			log.Printf("udp-stats paced_waits=%d paced_wait_total=%s paced_wait_max=%s", multi.pacedWaits.Load(), time.Duration(multi.pacedWaitNanos.Load()).Round(time.Millisecond), time.Duration(multi.pacedMaxWaitNanos.Load()).Round(time.Millisecond))
+		}
 		for i, p := range multi.adaptive.snapshot(time.Now()) {
 			log.Printf("udp-stats resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d data_reply_ewma=%s poll_reply_ewma=%s pacing_qps=%.1f rate_increases=%d rate_decreases=%d",
 				i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight,

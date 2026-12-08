@@ -84,3 +84,24 @@ func TestWriteToConcurrentExpiration(t *testing.T) {
 		t.Fatal("missing packet after expiration")
 	}
 }
+
+func TestQueueDropsCountsOnlyFullQueues(t *testing.T) {
+	c := NewQueuePacketConn(DummyAddr{}, 0)
+	defer c.Close()
+	addr := DummyAddr{}
+	for i := 0; i < QueueSize+3; i++ {
+		c.QueueIncoming([]byte{1}, addr)
+		if _, err := c.WriteTo([]byte{1}, addr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if in, out := c.QueueDrops(); in != 3 || out != 3 {
+		t.Fatalf("queue drops = %d, %d; want 3, 3", in, out)
+	}
+	_ = c.Close()
+	c.QueueIncoming([]byte{1}, addr)
+	_, _ = c.WriteTo([]byte{1}, addr)
+	if in, out := c.QueueDrops(); in != 3 || out != 3 {
+		t.Fatalf("closed queue changed overflow counts: %d, %d", in, out)
+	}
+}
