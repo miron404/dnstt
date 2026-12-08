@@ -34,7 +34,8 @@ class EchoServer(socketserver.ThreadingTCPServer):
 
 
 class Relay:
-    def __init__(self, server, dead=False, rate=0, burst=16, delay=0):
+    def __init__(self, server, dead=False, rate=0, burst=16, delay=0,
+                 rate_after=None, change_after=0, drop_every=0):
         self.server = server
         self.dead = dead
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -52,6 +53,11 @@ class Relay:
         self.refill = time.monotonic()
         self.delay = delay
         self.rate_drops = 0
+        self.random_drops = 0
+        self.drop_every = drop_every
+        self.rate_after = rate_after
+        self.change_after = change_after
+        self.first_query = None
         self.scheduled = []
         self.sequence = 0
 
@@ -69,6 +75,14 @@ class Relay:
             raise self.error
 
     def allow_query(self, now):
+        if self.first_query is None:
+            self.first_query = now
+        if self.rate_after is not None and now - self.first_query >= self.change_after:
+            self.rate = self.rate_after
+            self.rate_after = None
+        if self.drop_every and self.queries % self.drop_every == 0:
+            self.random_drops += 1
+            return False
         if not self.rate:
             return True
         self.tokens = min(self.burst, self.tokens + (now - self.refill) * self.rate)
@@ -248,7 +262,8 @@ def run_case(socks_address, pubkey, server_address, label, options, dead_first, 
             f"total={time.monotonic() - start:.3f}s "
             f"relay_queries={a.queries},{b.queries} "
             f"relay_replies={a.replies},{b.replies} "
-            f"rate_drops={a.rate_drops},{b.rate_drops} bytes={2*size}", flush=True,
+            f"rate_drops={a.rate_drops},{b.rate_drops} "
+            f"other_drops={a.random_drops},{b.random_drops} bytes={2*size}", flush=True,
         )
 
 
@@ -278,11 +293,42 @@ def run_resolver_experiments(socks_address, pubkey, server_address):
         raise RuntimeError(f"resolver experiments failed: {failed}")
 
 
+def run_auto_pacing_experiments(socks_address, pubkey, server_address, scenario):
+    scenarios = {
+        "asymmetric": ({"rate": 25, "burst": 8, "delay": 0.04},
+                       {"rate": 100, "burst": 12, "delay": 0.01}),
+        "rate-change": ({"rate": 80, "burst": 12, "delay": 0.015, "rate_after": 20, "change_after": 5},
+                        {"rate": 35, "burst": 8, "delay": 0.025, "rate_after": 90, "change_after": 5}),
+        "isolated-loss": ({"rate": 75, "burst": 12, "delay": 0.015, "drop_every": 17},
+                          {"rate": 75, "burst": 12, "delay": 0.025, "drop_every": 23}),
+    }
+    a, b = scenarios[scenario]
+    failures = []
+    for trial in range(2):
+        policies = ["adaptive", "fixed32", "auto"] if trial == 0 else ["auto", "fixed32", "adaptive"]
+        for policy in policies:
+            label = f"{scenario}/{policy}/trial-{trial+1}"
+            options = "udp-policy=adaptive;poll=warm;udp-stats=1"
+            if policy == "fixed32":
+                options += ";udp-qps=32"
+            elif policy == "auto":
+                options += ";udp-qps=auto"
+            try:
+                run_case(socks_address, pubkey, server_address, label, options,
+                         False, a, b, size=64*1024)
+            except (OSError, EOFError, AssertionError, RuntimeError) as err:
+                print(f"{label}: FAILED {type(err).__name__}: {err}", flush=True)
+                failures.append(label)
+    if failures:
+        raise RuntimeError(f"auto pacing experiments failed: {failures}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=Path)
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--resolver-experiment", action="store_true")
+    parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -323,12 +369,15 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        if args.resolver_experiment:
+                        if args.auto_pacing_scenario:
+                            run_auto_pacing_experiments(socks_address, pubkey, server_address, args.auto_pacing_scenario)
+                        elif args.resolver_experiment:
                             run_resolver_experiments(socks_address, pubkey, server_address)
                         else:
                             run_case(socks_address, pubkey, server_address, "legacy", "", False)
                             run_case(socks_address, pubkey, server_address, "round-robin-warm", "poll=warm", False)
                             run_case(socks_address, pubkey, server_address, "adaptive-dead-path", "udp-policy=adaptive;poll=inflight;udp-stats=1", True)
+                            run_case(socks_address, pubkey, server_address, "auto-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto;udp-stats=1", False, size=4*1024)
                     stats = (root / "client-state" / "stderr.log").read_text()
                     # Only print the new aggregate diagnostic lines, not the
                     # PT's other logs (which may contain bridge arguments).
