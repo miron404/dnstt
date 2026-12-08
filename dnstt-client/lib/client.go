@@ -155,6 +155,7 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			udpStats := false
 			var statsInterval time.Duration
 			kcpSendWindow := turbotunnel.QueueSize / 2
+			autoKCPWindow := false
 
 			if arg, ok := local.Req.Args.Get("doh"); ok {
 				remoteAddr = turbotunnel.DummyAddr{}
@@ -215,11 +216,16 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 					udpStats = true
 				}
 				if value, ok := local.Req.Args.Get("udp-kcp-window"); ok {
-					kcpSendWindow, err = parseKCPSendWindow(value)
-					if err != nil {
-						log.Print(err)
-						_ = local.Reject()
-						return
+					if value == "auto" {
+						autoKCPWindow = true
+						kcpSendWindow = initialAdaptiveWindow
+					} else {
+						kcpSendWindow, err = parseKCPSendWindow(value)
+						if err != nil {
+							log.Print(err)
+							_ = local.Reject()
+							return
+						}
 					}
 				}
 				policy, _ := local.Req.Args.Get("udp-policy")
@@ -267,6 +273,15 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				log.Printf("Missing DNS server. Use 'doh', 'dot' or 'udp' argument to provide one!")
 				_ = local.Reject()
 				return
+			}
+
+			if autoKCPWindow {
+				multi, ok := pconn.(*multiUDPConn)
+				if !ok || !multi.isPaced() || len(multi.resolvers) != 1 {
+					log.Print("udp-kcp-window=auto requires a single paced UDP resolver")
+					_ = local.Reject()
+					return
+				}
 			}
 
 			if arg, ok := local.Req.Args.Get("pubkey"); ok {
@@ -352,6 +367,13 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 
 			if kcpSendWindow != turbotunnel.QueueSize/2 {
 				conn.SetWindowSize(kcpSendWindow, turbotunnel.QueueSize/2)
+			}
+			if dnsConn.stats != nil {
+				dnsConn.stats.kcpWindow.Store(int32(kcpSendWindow))
+			}
+			if autoKCPWindow {
+				stopWindow := dnsConn.startAdaptiveKCPWindow(conn)
+				defer stopWindow()
 			}
 			if statsInterval > 0 {
 				stopStats := dnsConn.startUDPSampling(conn, statsInterval)

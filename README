@@ -144,6 +144,13 @@ packets that never reached the DNS socket.
 For controlled KCP/pacing comparisons, `udp-kcp-window=16` changes the
 client send window only, within 8–64 segments. The default 64 and receive
 window are unchanged; smaller values may reduce bursts but limit uploads.
+The experimental `udp-kcp-window=auto` requires one paced UDP resolver.
+It starts at 16 segments, estimates a target from the query budget and
+measured data-query reply latency, then adjusts within 8–64 segments.
+Sustained local queue pressure or newly observed drops take precedence
+over the target. Stale feedback cannot increase the window. This is a
+heuristic, not a measurement of KCP bandwidth-delay product. It never
+changes the receive window or KCP retransmission logic.
 
 These counters are for local testing, not remote analytics. KCP packet
 bytes include protocol overhead and retransmissions; they are not Tor
