@@ -42,6 +42,7 @@ type QueuePacketConn struct {
 	err atomic.Value
 	incomingDropped atomic.Uint64
 	outgoingDropped atomic.Uint64
+	outgoingPeak atomic.Uint64
 }
 
 // NewQueuePacketConn makes a new QueuePacketConn, set to track recent peers
@@ -122,10 +123,23 @@ func (c *QueuePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	// Copy the slice so that the caller may reuse it.
 	buf := make([]byte, len(p))
 	copy(buf, p)
-	if !c.remotes.enqueue(addr, buf) {
+	accepted, depth := c.remotes.enqueue(addr, buf)
+	if !accepted {
 		c.outgoingDropped.Add(1)
 	}
+	for old := c.outgoingPeak.Load(); uint64(depth) > old; old = c.outgoingPeak.Load() {
+		if c.outgoingPeak.CompareAndSwap(old, uint64(depth)) {
+			break
+		}
+	}
 	return len(buf), nil
+}
+
+// OutgoingQueueDepth returns the current peer queue depth and the highest
+// observed depth at enqueue time across this connection. The depth is an
+// observation, not a reservation. For the client there is only one peer.
+func (c *QueuePacketConn) OutgoingQueueDepth(addr net.Addr) (int, uint64) {
+	return len(c.OutgoingQueue(addr)), c.outgoingPeak.Load()
 }
 
 // QueueDrops reports packets discarded because the local incoming or

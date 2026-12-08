@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -152,6 +153,8 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			var err error
 			pollMode := PollLegacy
 			udpStats := false
+			var statsInterval time.Duration
+			kcpSendWindow := turbotunnel.QueueSize / 2
 
 			if arg, ok := local.Req.Args.Get("doh"); ok {
 				remoteAddr = turbotunnel.DummyAddr{}
@@ -198,6 +201,23 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 						udpStats = true
 					default:
 						log.Print("udp-stats must be 0 or 1")
+						_ = local.Reject()
+						return
+					}
+				}
+				if value, ok := local.Req.Args.Get("udp-stats-interval"); ok {
+					statsInterval, err = time.ParseDuration(value)
+					if err != nil || statsInterval < time.Second || statsInterval > time.Minute {
+						log.Print("udp-stats-interval must be between 1s and 1m")
+						_ = local.Reject()
+						return
+					}
+					udpStats = true
+				}
+				if value, ok := local.Req.Args.Get("udp-kcp-window"); ok {
+					kcpSendWindow, err = parseKCPSendWindow(value)
+					if err != nil {
+						log.Print(err)
 						_ = local.Reject()
 						return
 					}
@@ -328,6 +348,14 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				_ = local.Reject()
 
 				return
+			}
+
+			if kcpSendWindow != turbotunnel.QueueSize/2 {
+				conn.SetWindowSize(kcpSendWindow, turbotunnel.QueueSize/2)
+			}
+			if statsInterval > 0 {
+				stopStats := dnsConn.startUDPSampling(conn, statsInterval)
+				defer stopStats()
 			}
 
 			// Put a Noise channel on top of the KCP conn.
@@ -477,4 +505,12 @@ func Start(listenAddr string, utlsClientHelloID *utls.ClientHelloID) {
 func Stop() {
 	log.Println("synthesizing SIGTERM because of explicit Stop call")
 	sigChan <- syscall.SIGTERM
+}
+
+func parseKCPSendWindow(value string) (int, error) {
+	window, err := strconv.Atoi(value)
+	if err != nil || window < 8 || window > turbotunnel.QueueSize/2 {
+		return 0, fmt.Errorf("udp-kcp-window must be an integer between 8 and %d", turbotunnel.QueueSize/2)
+	}
+	return window, nil
 }

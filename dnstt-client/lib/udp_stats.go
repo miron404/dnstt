@@ -4,6 +4,8 @@ import (
 	"log"
 	"sync/atomic"
 	"time"
+
+	"github.com/xtaci/kcp-go/v5"
 )
 
 // Counters describe DNS and KCP wire traffic, NOT application goodput.
@@ -63,4 +65,49 @@ func (c *DNSPacketConn) logUDPStats() {
 				p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.pacingRate, p.rateIncreases, p.rateDecreases)
 		}
 	}
+}
+
+// startUDPSampling reports cumulative counters plus a short-interval delta.
+// The returned stop function waits for the sampler, so it cannot outlive
+// the SOCKS handler. No addresses, domain names or query contents are logged.
+func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Duration) func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		last := time.Now()
+		var previousQueries, previousReplies uint64
+		s := c.stats
+		previousQueries = s.dataQueries.Load() + s.emptyQueries.Load()
+		previousReplies = s.replies.Load()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-c.Done():
+				return
+			case <-ticker.C:
+				now := time.Now()
+				queries := s.dataQueries.Load() + s.emptyQueries.Load()
+				replies := s.replies.Load()
+				elapsed := now.Sub(last).Seconds()
+				in, out := c.QueueDrops()
+				depth, peak := c.OutgoingQueueDepth(c.peer)
+				log.Printf("udp-stats sample=1 session=%08x elapsed=%s interval=%.3f query_qps=%.2f reply_qps=%.2f data_queries=%d empty_queries=%d replies=%d kcp_sent_bytes=%d kcp_received_bytes=%d local_incoming_queue_drops=%d local_outgoing_queue_drops=%d queue_depth=%d queue_peak=%d kcp_srtt_ms=%d kcp_rto_ms=%d kcp_rttvar_ms=%d",
+					conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), elapsed, float64(queries-previousQueries)/elapsed, float64(replies-previousReplies)/elapsed,
+					s.dataQueries.Load(), s.emptyQueries.Load(), replies, s.kcpSentBytes.Load(), s.kcpReceivedBytes.Load(),
+					in, out, depth, peak, conn.GetSRTT(), conn.GetRTO(), conn.GetRTTVar())
+				if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
+					for i, p := range multi.adaptive.snapshot(now) {
+						log.Printf("udp-stats sample=1 session=%08x elapsed=%s resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d pacing_qps=%.1f data_reply_ewma=%s poll_reply_ewma=%s",
+							conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight, p.pacingRate,
+							p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond))
+					}
+				}
+				last, previousQueries, previousReplies = now, queries, replies
+			}
+		}
+	}()
+	return func() { close(stop); <-done }
 }

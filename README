@@ -130,6 +130,16 @@ client from DNS/network losses. Pacing diagnostics additionally report the
 number of sends that waited for a token, their total wait and longest wait
 (excluding deferred empty polls and sends canceled by shutdown).
 
+For time-series measurements set `udp-stats-interval=2s` (1s to 1m;
+implicitly enables diagnostics). Cumulative samples include actual query
+and reply rates over each interval, local queue depth and observed peak,
+KCP SRTT/RTO/RTT variance, and per-resolver feedback/rate estimates.
+KCP RTT includes transport queueing; it is not raw DNS RTT.
+
+For controlled KCP/pacing comparisons, `udp-kcp-window=16` changes the
+client send window only, within 8–64 segments. The default 64 and receive
+window are unchanged; smaller values may reduce bursts but limit uploads.
+
 These counters are for local testing, not remote analytics. KCP packet
 bytes include protocol overhead and retransmissions; they are not Tor
 application goodput. The summary itself contains no domain, keys, query
