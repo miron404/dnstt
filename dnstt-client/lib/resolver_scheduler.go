@@ -72,6 +72,7 @@ type resolverPath struct {
 	inflight      int
 	failures      int
 	lastAttempt   time.Time
+	lastSuccess   time.Time
 	cooldownUntil time.Time
 }
 
@@ -97,10 +98,12 @@ func newResolverScheduler(n int) *resolverScheduler {
 	return s
 }
 
-func (s *resolverScheduler) update(now time.Time, i int, elapsed time.Duration, usable bool) {
+func (s *resolverScheduler) update(now time.Time, i int, sent time.Time, usable bool) {
 	p := &s.paths[i]
 	p.inflight--
 	if usable {
+		elapsed := now.Sub(sent)
+		p.lastSuccess = now
 		p.success = 0.8*p.success + 0.2
 		p.failures = 0
 		p.cooldownUntil = time.Time{}
@@ -112,6 +115,12 @@ func (s *resolverScheduler) update(now time.Time, i int, elapsed time.Duration, 
 		return
 	}
 	p.success *= 0.8
+	// Old requests may time out after the resolver has returned fresh
+	// usable replies. Count the loss in the EWMA, but do not mistake it
+	// for a consecutive outage of a demonstrably working path.
+	if !p.lastSuccess.IsZero() && sent.Before(p.lastSuccess) {
+		return
+	}
 	p.failures++
 	if p.failures >= 3 {
 		p.cooldownUntil = now.Add(resolverCooldown)
@@ -126,7 +135,7 @@ func (s *resolverScheduler) expire(now time.Time) {
 	for key, sent := range s.pending {
 		if now.Sub(sent) >= resolverFeedbackTimeout {
 			delete(s.pending, key)
-			s.update(now, key.path, now.Sub(sent), false)
+			s.update(now, key.path, sent, false)
 		}
 	}
 }
@@ -193,6 +202,6 @@ func (s *resolverScheduler) finish(now time.Time, i int, query resolverQueryKey,
 	key := resolverPendingKey{i, query}
 	if sent, ok := s.pending[key]; ok {
 		delete(s.pending, key)
-		s.update(now, i, now.Sub(sent), usable)
+		s.update(now, i, sent, usable)
 	}
 }
