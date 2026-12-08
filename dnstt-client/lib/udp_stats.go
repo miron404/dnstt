@@ -94,10 +94,10 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 				elapsed := now.Sub(last).Seconds()
 				in, out := c.QueueDrops()
 				depth, peak := c.OutgoingQueueDepth(c.peer)
-				log.Printf("udp-stats sample=1 session=%08x elapsed=%s interval=%.3f query_qps=%.2f reply_qps=%.2f data_queries=%d empty_queries=%d replies=%d kcp_sent_bytes=%d kcp_received_bytes=%d local_incoming_queue_drops=%d local_outgoing_queue_drops=%d queue_depth=%d queue_peak=%d kcp_srtt_ms=%d kcp_rto_ms=%d kcp_rttvar_ms=%d",
+				log.Printf("udp-stats sample=1 session=%08x elapsed=%s interval=%.3f query_qps=%.2f reply_qps=%.2f data_queries=%d empty_queries=%d replies=%d kcp_sent_bytes=%d kcp_received_bytes=%d local_incoming_queue_drops=%d local_outgoing_queue_drops=%d queue_depth=%d queue_peak=%d kcp_srtt_ms=%d kcp_rto_ms=%d",
 					conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), elapsed, float64(queries-previousQueries)/elapsed, float64(replies-previousReplies)/elapsed,
 					s.dataQueries.Load(), s.emptyQueries.Load(), replies, s.kcpSentBytes.Load(), s.kcpReceivedBytes.Load(),
-					in, out, depth, peak, conn.GetSRTT(), conn.GetRTO(), conn.GetRTTVar())
+					in, out, depth, peak, conn.GetSRTT(), conn.GetRTO())
 				if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 					for i, p := range multi.adaptive.snapshot(now) {
 						log.Printf("udp-stats sample=1 session=%08x elapsed=%s resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d pacing_qps=%.1f data_reply_ewma=%s poll_reply_ewma=%s",
