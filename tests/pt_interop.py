@@ -8,6 +8,7 @@ The TCP echo service stands in for Tor's ORPort.
 
 import argparse
 import contextlib
+import heapq
 import os
 from pathlib import Path
 import queue
@@ -33,18 +34,26 @@ class EchoServer(socketserver.ThreadingTCPServer):
 
 
 class Relay:
-    def __init__(self, server, dead=False):
+    def __init__(self, server, dead=False, rate=0, burst=16, delay=0):
         self.server = server
         self.dead = dead
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
-        self.sock.settimeout(0.1)
+        self.sock.settimeout(0.02)
         self.address = self.sock.getsockname()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.queries = 0
         self.replies = 0
         self.error = None
+        self.rate = rate
+        self.burst = burst
+        self.tokens = float(burst)
+        self.refill = time.monotonic()
+        self.delay = delay
+        self.rate_drops = 0
+        self.scheduled = []
+        self.sequence = 0
 
     def __enter__(self):
         self.thread.start()
@@ -59,10 +68,34 @@ class Relay:
         if self.error is not None and exc[0] is None:
             raise self.error
 
+    def allow_query(self, now):
+        if not self.rate:
+            return True
+        self.tokens = min(self.burst, self.tokens + (now - self.refill) * self.rate)
+        self.refill = now
+        if self.tokens < 1:
+            self.rate_drops += 1
+            return False
+        self.tokens -= 1
+        return True
+
+    def forward(self, data, addr):
+        if not self.delay:
+            self.sock.sendto(data, addr)
+            return
+        self.sequence += 1
+        heapq.heappush(self.scheduled, (time.monotonic() + self.delay, self.sequence, data, addr))
+
     def run(self):
         peer = None
         try:
             while not self.stop.is_set():
+                now = time.monotonic()
+                while self.scheduled and self.scheduled[0][0] <= now:
+                    _, _, data, addr = heapq.heappop(self.scheduled)
+                    self.sock.sendto(data, addr)
+                timeout = max(0.0001, min(0.02, self.scheduled[0][0] - now)) if self.scheduled else 0.02
+                self.sock.settimeout(timeout)
                 try:
                     data, addr = self.sock.recvfrom(65535)
                 except socket.timeout:
@@ -70,12 +103,12 @@ class Relay:
                 if addr == self.server:
                     self.replies += 1
                     if peer is not None and not self.dead:
-                        self.sock.sendto(data, peer)
+                        self.forward(data, peer)
                 else:
                     self.queries += 1
                     peer = addr
-                    if not self.dead:
-                        self.sock.sendto(data, self.server)
+                    if not self.dead and self.allow_query(time.monotonic()):
+                        self.forward(data, self.server)
         except OSError as err:
             self.error = err
 
@@ -190,13 +223,13 @@ def managed_pt(command, state, env_extra, method, done):
             proc.stdout.close()
 
 
-def run_case(socks_address, pubkey, server_address, label, options, dead_first):
-    with Relay(server_address, dead_first) as a, Relay(server_address) as b:
+def run_case(socks_address, pubkey, server_address, label, options, dead_first, relay_a=None, relay_b=None, size=16*1024):
+    with Relay(server_address, dead_first, **(relay_a or {})) as a, Relay(server_address, **(relay_b or {})) as b:
         addresses = [a.address] if label == "legacy" else [a.address, b.address]
         args = f"domain=t.example.com;pubkey={pubkey};udp=" + ",".join(map(endpoint, addresses))
         if options:
             args += ";" + options
-        payload = bytes((i * 31 + i // 251) % 256 for i in range(16 * 1024))
+        payload = bytes((i * 31 + i // 251) % 256 for i in range(size))
         start = time.monotonic()
         with open_socks(socks_address, args) as sock:
             handshake = time.monotonic() - start
@@ -214,14 +247,40 @@ def run_case(socks_address, pubkey, server_address, label, options, dead_first):
             f"{label}: echo OK, handshake={handshake:.3f}s "
             f"total={time.monotonic() - start:.3f}s "
             f"relay_queries={a.queries},{b.queries} "
-            f"relay_replies={a.replies},{b.replies}", flush=True,
+            f"relay_replies={a.replies},{b.replies} "
+            f"rate_drops={a.rate_drops},{b.rate_drops} bytes={2*size}", flush=True,
         )
+
+
+def run_resolver_experiments(socks_address, pubkey, server_address):
+    # Both scenarios use real baseline DNSTT, including its DNS reply hold.
+    # A token bucket drops excess queries, rather than delaying every packet.
+    scenarios = [
+        ("asymmetric", {"rate": 25, "burst": 8, "delay": 0.04}, {"rate": 160, "burst": 24, "delay": 0.01}),
+        ("both-limited", {"rate": 65, "burst": 12, "delay": 0.015}, {"rate": 65, "burst": 12, "delay": 0.025}),
+    ]
+    failed = []
+    for trial in range(2):
+        for scenario, a, b in scenarios:
+            policies = ["round-robin", "adaptive"] if trial == 0 else ["adaptive", "round-robin"]
+            for policy in policies:
+                label = f"{scenario}/{policy}/trial-{trial+1}"
+                try:
+                    run_case(socks_address, pubkey, server_address, label,
+                             f"udp-policy={policy};poll=warm;udp-stats=1", False,
+                             a, b, size=8*1024)
+                except (OSError, EOFError, AssertionError, RuntimeError) as err:
+                    print(f"{label}: FAILED {type(err).__name__}: {err}", flush=True)
+                    failed.append(label)
+    if failed:
+        raise RuntimeError(f"resolver experiments failed: {failed}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=Path)
     parser.add_argument("--server", required=True, type=Path)
+    parser.add_argument("--resolver-experiment", action="store_true")
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -262,9 +321,20 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        run_case(socks_address, pubkey, server_address, "legacy", "", False)
-                        run_case(socks_address, pubkey, server_address, "round-robin-warm", "poll=warm", False)
-                        run_case(socks_address, pubkey, server_address, "adaptive-dead-path", "udp-policy=adaptive;poll=inflight", True)
+                        if args.resolver_experiment:
+                            run_resolver_experiments(socks_address, pubkey, server_address)
+                        else:
+                            run_case(socks_address, pubkey, server_address, "legacy", "", False)
+                            run_case(socks_address, pubkey, server_address, "round-robin-warm", "poll=warm", False)
+                            run_case(socks_address, pubkey, server_address, "adaptive-dead-path", "udp-policy=adaptive;poll=inflight;udp-stats=1", True)
+                    stats = (root / "client-state" / "stderr.log").read_text()
+                    # Only print the new aggregate diagnostic lines, not the
+                    # PT's other logs (which may contain bridge arguments).
+                    summaries = [line for line in stats.splitlines() if " udp-stats " in line]
+                    if not summaries or not any("resolver_index=" in line for line in summaries):
+                        raise RuntimeError("missing opt-in UDP session diagnostics")
+                    for line in summaries:
+                        print(line, flush=True)
             finally:
                 echo.shutdown()
                 worker.join(2)
