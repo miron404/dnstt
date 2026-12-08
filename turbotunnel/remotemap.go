@@ -71,6 +71,18 @@ func (m *RemoteMap) SendQueue(addr net.Addr) chan []byte {
 	return m.inner.Lookup(addr, time.Now()).SendQueue
 }
 
+// enqueue places p in the send queue without blocking. Lookup and send must
+// hold the same lock: removeExpired may otherwise close the queue between them.
+func (m *RemoteMap) enqueue(addr net.Addr, p []byte) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	select {
+	case m.inner.Lookup(addr, time.Now()).SendQueue <- p:
+	default:
+		// Drop the outgoing packet if the send queue is full.
+	}
+}
+
 // Stash places p in the stash corresponding to addr, if the stash is not
 // already occupied. Returns true if the p was placed in the stash, false
 // otherwise.
