@@ -76,6 +76,10 @@ func NewName(labels [][]byte) (Name, error) {
 	// Various objects and parameters in the DNS have size limits.
 	//   labels          63 octets or less
 	//   names           255 octets or less
+	// A standalone name cannot use compression pointers to preceding
+	// names. Its wire length is exactly one length octet per label,
+	// the label bytes, and the final zero octet.
+	length := 1
 	for _, label := range labels {
 		if len(label) == 0 {
 			return nil, ErrZeroLengthLabel
@@ -83,11 +87,9 @@ func NewName(labels [][]byte) (Name, error) {
 		if len(label) > 63 {
 			return nil, ErrLabelTooLong
 		}
+		length += 1 + len(label)
 	}
-	// Check the total length.
-	builder := newMessageBuilder()
-	builder.WriteName(name)
-	if len(builder.Bytes()) > 255 {
+	if length > 255 {
 		return nil, ErrNameTooLong
 	}
 	return name, nil

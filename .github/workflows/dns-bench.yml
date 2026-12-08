@@ -1,0 +1,32 @@
+name: DNS encoding microbenchmarks
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'dns/dns.go'
+      - 'dns/name_bench_test.go'
+      - '.github/workflows/dns-bench.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Benchmark baseline
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/name-baseline" 0a5fdbc91ac72730bfde7dd1819ea93e87476337
+          cp dns/name_bench_test.go "$RUNNER_TEMP/name-baseline/dns/"
+          cd "$RUNNER_TEMP/name-baseline"
+          go test -run '^TestNewNameWireLengthBoundary$' -bench '^BenchmarkNewNameClientQuery$' -benchmem -count=3 ./dns
+      - name: Benchmark current code
+        run: go test -run '^TestNewNameWireLengthBoundary$' -bench '^BenchmarkNewNameClientQuery$' -benchmem -count=3 ./dns
