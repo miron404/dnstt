@@ -1,0 +1,98 @@
+package dnstt_client
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+	"sync/atomic"
+
+	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
+)
+
+// multiUDPConn presents multiple UDP resolver endpoints as one logical peer.
+// A query is sent to exactly one resolver, without altering the DNS message.
+// KCP and DNSPacketConn therefore retain their original session semantics.
+type multiUDPConn struct {
+	*net.UDPConn
+	resolvers []netip.AddrPort
+	allowed   map[netip.AddrPort]struct{}
+	next      atomic.Uint64
+}
+
+func normalizeResolver(addr netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+}
+
+func parseUDPResolvers(spec string) ([]netip.AddrPort, error) {
+	var resolvers []netip.AddrPort
+	seen := make(map[netip.AddrPort]struct{})
+	for _, entry := range strings.Split(spec, ",") {
+		entry = strings.TrimSpace(entry)
+		addr, err := net.ResolveUDPAddr("udp", entry)
+		if err != nil {
+			return nil, fmt.Errorf("invalid UDP resolver %q: %w", entry, err)
+		}
+		endpoint := normalizeResolver(addr.AddrPort())
+		if !endpoint.IsValid() || endpoint.Addr().IsUnspecified() || endpoint.Port() == 0 {
+			return nil, fmt.Errorf("invalid UDP resolver endpoint %q", entry)
+		}
+		if _, ok := seen[endpoint]; ok {
+			continue
+		}
+		seen[endpoint] = struct{}{}
+		resolvers = append(resolvers, endpoint)
+	}
+	return resolvers, nil
+}
+
+func newMultiUDPConn(spec string) (*multiUDPConn, error) {
+	resolvers, err := parseUDPResolvers(spec)
+	if err != nil {
+		return nil, err
+	}
+	// Match the socket family to the configured resolvers where possible.
+	network := "udp"
+	all4, all6 := true, true
+	for _, addr := range resolvers {
+		all4 = all4 && addr.Addr().Is4()
+		all6 = all6 && addr.Addr().Is6()
+	}
+	if all4 {
+		network = "udp4"
+	} else if all6 {
+		network = "udp6"
+	}
+	conn, err := net.ListenUDP(network, nil)
+	if err != nil {
+		return nil, err
+	}
+	c := &multiUDPConn{
+		UDPConn:   conn,
+		resolvers: resolvers,
+		allowed:   make(map[netip.AddrPort]struct{}, len(resolvers)),
+	}
+	for _, addr := range resolvers {
+		c.allowed[addr] = struct{}{}
+	}
+	return c, nil
+}
+
+func (c *multiUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	i := (c.next.Add(1) - 1) % uint64(len(c.resolvers))
+	return c.WriteToUDPAddrPort(p, c.resolvers[i])
+}
+
+func (c *multiUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.ReadFromUDPAddrPort(p)
+		if err != nil {
+			return n, nil, err
+		}
+		if _, ok := c.allowed[normalizeResolver(addr)]; ok {
+			return n, turbotunnel.DummyAddr{}, nil
+		}
+	}
+}
+
+var _ net.PacketConn = (*multiUDPConn)(nil)

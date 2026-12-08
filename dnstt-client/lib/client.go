@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -180,21 +181,26 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				pconn, err = NewTLSPacketConn(arg, dialTLSContext)
 
 			} else if arg, ok := local.Req.Args.Get("udp"); ok {
-				remoteAddr, err = net.ResolveUDPAddr("udp", arg)
-				if err == nil {
-					pconn, err = net.ListenUDP("udp", nil)
+				if strings.Contains(arg, ",") {
+					remoteAddr = turbotunnel.DummyAddr{}
+					pconn, err = newMultiUDPConn(arg)
+				} else {
+					remoteAddr, err = net.ResolveUDPAddr("udp", arg)
+					if err == nil {
+						pconn, err = net.ListenUDP("udp", nil)
+					}
 				}
 			}
 
-			// Release the transport on all early returns (including invalid
-			// bridge arguments). Once wrapped, DNSPacketConn owns it.
-			if pconn != nil {
-				defer func() { _ = pconn.Close() }()
-			}
 			if err != nil {
 				log.Printf("DNS server error: %v\n", err)
 				_ = local.Reject()
 				return
+			}
+			// Release the transport on all early returns (including invalid
+			// bridge arguments). Once wrapped, DNSPacketConn owns it.
+			if pconn != nil {
+				defer func() { _ = pconn.Close() }()
 			}
 
 			if remoteAddr == nil || pconn == nil {

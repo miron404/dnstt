@@ -11,6 +11,23 @@ The documentation here is not updated fully to reflect these patches.
 If you want to use the original DNSTT project as intended, please use the original code
 which can be found here: https://www.bamsoftware.com/software/dnstt/
 
+## UDP resolver lists (managed PT)
+
+The client accepts a comma-separated list of UDP resolver addresses in
+the SOCKS bridge argument `udp`, for example
+`udp=192.0.2.53:53,198.51.100.53:53` (documentation-only addresses).
+Each resolver must be able to resolve the same tunnel domain to the same
+DNSTT server. IPv6 literals use the usual bracketed host:port syntax.
+Queries are assigned round-robin, not duplicated. All responses from
+configured resolver endpoints belong to the same logical KCP peer and
+client ID; responses from other endpoints are discarded.
+
+This is opt-in. A single address continues to use the original UDP
+transport. Round-robin is not adaptive failover: a slow or unavailable
+resolver may reduce throughput, and using multiple resolvers exposes
+plaintext DNS metadata to each of them. The server and tunnel wire
+format are unchanged.
+
 ## Original README
 
 Userspace DNS tunnel with support for DoH and DoT
