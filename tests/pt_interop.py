@@ -350,17 +350,34 @@ def run_window_experiments(socks_address, pubkey, server_address, scenario):
         "asymmetric-loss": (64, 0.04, 0.26, 19, False),
         "download600": (128, 0.30, 0.30, 0, True),
     }
-    rate, delay, reply_delay, drop_every, download = scenarios[scenario]
-    relay = {"rate": rate, "burst": 8, "delay": delay,
-             "reply_delay": reply_delay, "drop_every": drop_every}
+    if scenario == "auto-capacity-change":
+        # Change the resolver's capacity independently of both client
+        # controllers while a sustained transfer is in progress.
+        rate, download = "auto-delivery", False
+        relay = {"rate": 128, "burst": 8, "delay": 0.075,
+                 "rate_after": 32, "change_after": 3}
+        size = 48*1024
+        candidates = [64, 16, "auto"]
+    elif scenario == "auto-capacity-recovery":
+        rate, download = "auto-delivery", False
+        relay = {"rate": 32, "burst": 8, "delay": 0.075,
+                 "rate_after": 128, "change_after": 3}
+        size = 48*1024
+        candidates = [64, 16, "auto"]
+    else:
+        rate, delay, reply_delay, drop_every, download = scenarios[scenario]
+        relay = {"rate": rate, "burst": 8, "delay": delay,
+                 "reply_delay": reply_delay, "drop_every": drop_every}
+        size = 64*1024 if download else 16*1024
+        candidates = [64, 32, 16, 8, "auto"]
     for trial in range(2):
-        windows = [64, 32, 16, 8, "auto"] if trial == 0 else ["auto", 8, 16, 32, 64]
+        windows = candidates if trial == 0 else list(reversed(candidates))
         for window in windows:
             label = f"{scenario}/window-{window}/trial-{trial+1}"
             options = (f"udp-policy=adaptive;poll=warm;udp-qps={rate};"
                        f"udp-kcp-window={window};udp-stats-interval=1s")
             run_case(socks_address, pubkey, server_address, label, options,
-                     False, relay, size=64*1024 if download else 16*1024,
+                     False, relay, size=size,
                      single=True, download=download)
 
 
@@ -370,7 +387,7 @@ def main():
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--resolver-experiment", action="store_true")
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
-    parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600"])
+    parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())

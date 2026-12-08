@@ -56,3 +56,37 @@ func TestAdaptiveWindowHighRTTAndStaleFeedback(t *testing.T) {
 		t.Fatalf("high RTT window = %d", w.current)
 	}
 }
+
+func TestAdaptiveWindowFollowsChangingBudget(t *testing.T) {
+	w := adaptiveWindow{current: 64}
+	for i := 0; i < 20; i++ {
+		w.update(32, 150*time.Millisecond, 0, 0, true)
+	}
+	if w.current != 10 {
+		t.Fatalf("reduced budget window = %d, want 10", w.current)
+	}
+	for i := 0; i < 20; i++ {
+		w.update(128, 150*time.Millisecond, 0, 0, true)
+	}
+	if w.current != 28 {
+		t.Fatalf("recovered budget window = %d, want 28", w.current)
+	}
+}
+
+func TestResolverPollDoesNotRefreshDataLatency(t *testing.T) {
+	s := newResolverScheduler(1)
+	now := time.Unix(100, 0)
+	q := resolverQueryKey{1, "data"}
+	s.recordStart(now, 0, q, true, false)
+	s.finish(now.Add(80*time.Millisecond), 0, q, true)
+	dataSuccess := s.peekPaths()[0].lastDataSuccess
+	if dataSuccess != now.Add(80*time.Millisecond) {
+		t.Fatal("data success not recorded")
+	}
+	q = resolverQueryKey{2, "poll"}
+	s.recordStart(now.Add(6*time.Second), 0, q, true, true)
+	s.finish(now.Add(7*time.Second), 0, q, true)
+	if got := s.peekPaths()[0]; got.lastDataSuccess != dataSuccess || got.lastSuccess != now.Add(7*time.Second) {
+		t.Fatal("poll incorrectly refreshed data sample")
+	}
+}
