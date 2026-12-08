@@ -381,6 +381,34 @@ def run_window_experiments(socks_address, pubkey, server_address, scenario):
                      single=True, download=download)
 
 
+def run_model_experiments(socks_address, pubkey, server_address, scenario):
+    scenarios = {
+        "download600": ({"rate": 128, "burst": 8, "delay": 0.30}, True, 128*1024),
+        "download80": ({"rate": 64, "burst": 8, "delay": 0.04}, True, 128*1024),
+        "echo-loss": ({"rate": 64, "burst": 8, "delay": 0.04,
+                       "reply_delay": 0.26, "drop_every": 19}, False, 32*1024),
+    }
+    relay, download, size = scenarios[scenario]
+    failures = []
+    for trial in range(2):
+        profiles = ["unpaced", "auto-delivery", "auto-model"]
+        if trial:
+            profiles.reverse()
+        for profile in profiles:
+            label = f"{scenario}/{profile}/trial-{trial+1}"
+            options = "udp-policy=adaptive;poll=warm;udp-stats-interval=1s"
+            if profile != "unpaced":
+                options += f";udp-qps={profile}"
+            try:
+                run_case(socks_address, pubkey, server_address, label, options,
+                         False, relay, size=size, single=True, download=download)
+            except (OSError, EOFError, AssertionError, RuntimeError) as err:
+                print(f"{label}: FAILED {type(err).__name__}: {err}", flush=True)
+                failures.append(label)
+    if failures:
+        raise RuntimeError(f"DNS model experiments failed: {failures}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=Path)
@@ -388,6 +416,7 @@ def main():
     parser.add_argument("--resolver-experiment", action="store_true")
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
     parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery"])
+    parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -400,7 +429,7 @@ def main():
             check=True, timeout=10,
         )
         pubkey = public.read_text().strip()
-        handler = DownloadHandler if args.window_scenario in ("download32", "download600") else EchoHandler
+        handler = DownloadHandler if args.window_scenario in ("download32", "download600") or args.model_scenario in ("download600", "download80") else EchoHandler
         with EchoServer(("127.0.0.1", 0), handler) as echo:
             worker = threading.Thread(target=echo.serve_forever, daemon=True)
             worker.start()
@@ -429,7 +458,9 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        if args.window_scenario:
+                        if args.model_scenario:
+                            run_model_experiments(socks_address, pubkey, server_address, args.model_scenario)
+                        elif args.window_scenario:
                             run_window_experiments(socks_address, pubkey, server_address, args.window_scenario)
                         elif args.auto_pacing_scenario:
                             run_auto_pacing_experiments(socks_address, pubkey, server_address, args.auto_pacing_scenario)
