@@ -29,6 +29,16 @@ class EchoHandler(socketserver.BaseRequestHandler):
             pass
 
 
+class DownloadHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            size = int.from_bytes(read_exact(self.request, 4), "big")
+            if 0 < size <= 1024 * 1024:
+                self.request.sendall(test_payload(size))
+        except (OSError, EOFError):
+            pass
+
+
 class EchoServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
@@ -237,23 +247,28 @@ def managed_pt(command, state, env_extra, method, done):
             proc.stdout.close()
 
 
-def run_case(socks_address, pubkey, server_address, label, options, dead_first, relay_a=None, relay_b=None, size=16*1024):
+def test_payload(size):
+    return bytes((i * 31 + i // 251) % 256 for i in range(size))
+
+
+def run_case(socks_address, pubkey, server_address, label, options, dead_first, relay_a=None, relay_b=None, size=16*1024, single=False, download=False):
     with Relay(server_address, dead_first, **(relay_a or {})) as a, Relay(server_address, **(relay_b or {})) as b:
-        addresses = [a.address] if label == "legacy" else [a.address, b.address]
+        single = single or label == "legacy"
+        addresses = [a.address] if single else [a.address, b.address]
         args = f"domain=t.example.com;pubkey={pubkey};udp=" + ",".join(map(endpoint, addresses))
         if options:
             args += ";" + options
-        payload = bytes((i * 31 + i // 251) % 256 for i in range(size))
+        payload = test_payload(size)
         start = time.monotonic()
         with open_socks(socks_address, args) as sock:
             handshake = time.monotonic() - start
-            sock.sendall(payload)
+            sock.sendall(size.to_bytes(4, 'big') if download else payload)
             echo = read_exact(sock, len(payload))
             if echo != payload:
                 raise AssertionError(f"{label}: corrupted echo")
         if not a.queries:
             raise AssertionError(f"{label}: first relay not exercised")
-        if label != "legacy" and not b.queries:
+        if not single and not b.queries:
             raise AssertionError(f"{label}: second relay not exercised")
         if dead_first and a.replies:
             raise AssertionError("dead relay unexpectedly carried replies")
@@ -263,7 +278,7 @@ def run_case(socks_address, pubkey, server_address, label, options, dead_first, 
             f"relay_queries={a.queries},{b.queries} "
             f"relay_replies={a.replies},{b.replies} "
             f"rate_drops={a.rate_drops},{b.rate_drops} "
-            f"other_drops={a.random_drops},{b.random_drops} bytes={2*size}", flush=True,
+            f"other_drops={a.random_drops},{b.random_drops} bytes={size+4 if download else 2*size}", flush=True,
         )
 
 
@@ -323,12 +338,28 @@ def run_auto_pacing_experiments(socks_address, pubkey, server_address, scenario)
         raise RuntimeError(f"auto pacing experiments failed: {failures}")
 
 
+def run_window_experiments(socks_address, pubkey, server_address, scenario):
+    rate = 128 if scenario == "echo128" else 32
+    download = scenario == "download32"
+    relay = {"rate": rate, "burst": 8, "delay": 0.04}
+    for trial in range(2):
+        windows = [64, 32, 16, 8] if trial == 0 else [8, 16, 32, 64]
+        for window in windows:
+            label = f"{scenario}/window-{window}/trial-{trial+1}"
+            options = (f"udp-policy=adaptive;poll=warm;udp-qps={rate};"
+                       f"udp-kcp-window={window};udp-stats-interval=1s")
+            run_case(socks_address, pubkey, server_address, label, options,
+                     False, relay, size=64*1024 if download else 16*1024,
+                     single=True, download=download)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=Path)
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--resolver-experiment", action="store_true")
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
+    parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -341,7 +372,8 @@ def main():
             check=True, timeout=10,
         )
         pubkey = public.read_text().strip()
-        with EchoServer(("127.0.0.1", 0), EchoHandler) as echo:
+        handler = DownloadHandler if args.window_scenario == "download32" else EchoHandler
+        with EchoServer(("127.0.0.1", 0), handler) as echo:
             worker = threading.Thread(target=echo.serve_forever, daemon=True)
             worker.start()
             try:
@@ -369,7 +401,9 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        if args.auto_pacing_scenario:
+                        if args.window_scenario:
+                            run_window_experiments(socks_address, pubkey, server_address, args.window_scenario)
+                        elif args.auto_pacing_scenario:
                             run_auto_pacing_experiments(socks_address, pubkey, server_address, args.auto_pacing_scenario)
                         elif args.resolver_experiment:
                             run_resolver_experiments(socks_address, pubkey, server_address)
@@ -384,6 +418,8 @@ def main():
                     summaries = [line for line in stats.splitlines() if " udp-stats " in line]
                     if not summaries or not any("resolver_index=" in line for line in summaries):
                         raise RuntimeError("missing opt-in UDP session diagnostics")
+                    if args.window_scenario and not any("sample=1" in line and "kcp_rto_ms=" in line for line in summaries):
+                        raise RuntimeError("missing periodic KCP diagnostics")
                     for line in summaries:
                         print(line, flush=True)
             finally:
