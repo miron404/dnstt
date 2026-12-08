@@ -1,0 +1,27 @@
+name: UDP polling experiments
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'dnstt-client/lib/poll.go'
+      - 'dnstt-client/lib/dns.go'
+      - 'dnstt-server/udp_integration_test.go'
+      - '.github/workflows/polling-experiments.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Compare first-byte latency and idle query counts
+        env:
+          DNSTT_POLL_EXPERIMENT: "1"
+        run: go test -v -count=2 -run '^TestUDPTransportPollingProfiles$' ./dnstt-server

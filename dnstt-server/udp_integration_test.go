@@ -113,7 +113,7 @@ type udpTestChannel struct {
 	delay, jitter        time.Duration
 }
 
-func testEchoSession(ln *kcp.Listener, privkey []byte, mtu, size int, deadline time.Time, profile kcpTestProfile) error {
+func testEchoSession(ln *kcp.Listener, privkey []byte, mtu, size int, deadline time.Time, profile kcpTestProfile, pause time.Duration, onPause, onEcho func()) error {
 	conn, err := ln.AcceptKCP()
 	if err != nil {
 		return err
@@ -150,6 +150,11 @@ func testEchoSession(ln *kcp.Listener, privkey []byte, mtu, size int, deadline t
 	if _, err := io.ReadFull(stream, buf); err != nil {
 		return err
 	}
+	onPause()
+	if pause > 0 {
+		time.Sleep(pause)
+	}
+	onEcho()
 	if n, err := stream.Write(buf); err != nil || n != len(buf) {
 		return fmt.Errorf("echo write: %d/%d: %v", n, len(buf), err)
 	}
@@ -201,7 +206,29 @@ func TestUDPTransportKCPProfiles(t *testing.T) {
 	}
 }
 
+// Compare polling separately from bulk-transfer tuning: after the upload,
+// the server waits before starting its echo, as an application might while
+// fetching a resource. Measure first-byte delay from the actual echo start.
+func TestUDPTransportPollingProfiles(t *testing.T) {
+	if os.Getenv("DNSTT_POLL_EXPERIMENT") != "1" {
+		t.Skip("set DNSTT_POLL_EXPERIMENT=1 to compare polling profiles")
+	}
+	tc := udpTestChannel{name: "delayed-response", delay: 25 * time.Millisecond, jitter: 10 * time.Millisecond}
+	for _, pause := range []time.Duration{4 * time.Second, 12 * time.Second} {
+		for _, mode := range []client.PollMode{client.PollLegacy, client.PollWarm, client.PollResponsive} {
+			t.Run(fmt.Sprintf("%s/%s", pause, mode), func(t *testing.T) {
+				runUDPTransportWithPolling(t, tc, kcpTestProfile{name: "production"}, 8*1024, mode, pause)
+			})
+		}
+	}
+}
+
 func runUDPTransportRoundTrip(t *testing.T, tc udpTestChannel, profile kcpTestProfile, size int) {
+	t.Helper()
+	runUDPTransportWithPolling(t, tc, profile, size, client.PollLegacy, 0)
+}
+
+func runUDPTransportWithPolling(t *testing.T, tc udpTestChannel, profile kcpTestProfile, size int, mode client.PollMode, pause time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(45 * time.Second)
 	domain, err := dns.ParseName("t.example.com")
@@ -242,11 +269,6 @@ func runUDPTransportRoundTrip(t *testing.T, tc udpTestChannel, profile kcpTestPr
 		awaitTestWorker(t, sendDone, "DNS server sender")
 	}()
 
-	echoDone := make(chan error, 1)
-	go func() {
-		echoDone <- testEchoSession(ln, privkey, maxPayload-2, size, deadline, profile)
-	}()
-
 	clientWire := &impairedUDP{
 		PacketConn: openTestUDP(t),
 		dropEvery:  tc.queryDrop,
@@ -254,8 +276,24 @@ func runUDPTransportRoundTrip(t *testing.T, tc udpTestChannel, profile kcpTestPr
 		jitter:     tc.jitter,
 	}
 	defer clientWire.Close()
+
+	type echoTiming struct {
+		at           time.Time
+		pauseQueries uint64
+	}
+	echoStarted := make(chan echoTiming, 1)
+	echoDone := make(chan error, 1)
+	go func() {
+		var queriesAtPause uint64
+		echoDone <- testEchoSession(ln, privkey, maxPayload-2, size, deadline, profile, pause,
+			func() { queriesAtPause = clientWire.writes.Load() },
+			func() {
+				echoStarted <- echoTiming{time.Now(), clientWire.writes.Load() - queriesAtPause}
+			})
+	}()
+
 	remote := serverWire.LocalAddr()
-	dnsConn := client.NewDNSPacketConn(clientWire, remote, domain)
+	dnsConn := client.NewDNSPacketConnWithPolling(clientWire, remote, domain, mode)
 	defer dnsConn.Close()
 	conn, err := kcp.NewConn2(remote, nil, 0, 0, dnsConn)
 	if err != nil {
@@ -303,8 +341,16 @@ func runUDPTransportRoundTrip(t *testing.T, tc udpTestChannel, profile kcpTestPr
 		t.Fatalf("client write: %d/%d: %v", n, len(payload), err)
 	}
 	echo := make([]byte, size)
-	if _, err := io.ReadFull(stream, echo); err != nil {
+	if _, err := io.ReadFull(stream, echo[:1]); err != nil {
 		t.Fatal(err)
+	}
+	firstByte := time.Now()
+	timing := <-echoStarted
+	if _, err := io.ReadFull(stream, echo[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if pause > 0 {
+		t.Logf("poll_profile=%s pause=%s first_byte=%s pause_queries=%d", mode, pause, firstByte.Sub(timing.at), timing.pauseQueries)
 	}
 	if !bytes.Equal(payload, echo) {
 		t.Fatal("echo data corruption")
