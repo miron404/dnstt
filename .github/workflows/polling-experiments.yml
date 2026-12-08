@@ -6,6 +6,7 @@ on:
       - 'dnstt-client/lib/poll.go'
       - 'dnstt-client/lib/dns.go'
       - 'dnstt-server/udp_integration_test.go'
+      - 'dnstt-server/polling_integration_test.go'
       - '.github/workflows/polling-experiments.yml'
 
 permissions:
@@ -21,7 +22,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Compare first-byte latency and idle query counts
+      - name: Compare delayed responses after bulk upload
         env:
           DNSTT_POLL_EXPERIMENT: "1"
         run: go test -v -count=2 -run '^TestUDPTransportPollingProfiles$' ./dnstt-server
+      - name: Compare interactive first-byte latency with a one-byte request
+        env:
+          DNSTT_POLL_EXPERIMENT: "1"
+        run: go test -v -count=2 -run '^TestUDPTransportPollingInteractive$' ./dnstt-server
