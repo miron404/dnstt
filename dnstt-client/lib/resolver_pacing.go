@@ -80,6 +80,9 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 	for i := range s.pacing {
 		b := &s.pacing[i]
 		b.refill(now)
+		if len(s.autoRate) != 0 {
+			s.autoRate[i].adjust(now, b)
+		}
 		if wait := b.wait(); wait > 0 && (delay == 0 || wait < delay) {
 			delay = wait
 		}

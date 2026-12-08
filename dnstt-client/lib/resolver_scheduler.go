@@ -69,6 +69,7 @@ func resolverDNSReply(p []byte) (key resolverQueryKey, valid, usable bool) {
 type resolverObservation struct {
 	sent time.Time
 	poll bool
+	rateEpoch uint64
 }
 
 type resolverPath struct {
@@ -84,6 +85,9 @@ type resolverPath struct {
 	matchedOK     uint64
 	matchedError  uint64
 	timeouts      uint64
+	pacingRate    float64
+	rateIncreases uint64
+	rateDecreases uint64
 }
 
 // resolverScheduler is feedback for path selection, not KCP retransmission
@@ -96,6 +100,7 @@ type resolverScheduler struct {
 	lastSweep time.Time
 	next      int
 	pacing    []resolverBucket
+	autoRate  []autoRateController
 }
 
 func newResolverScheduler(n int) *resolverScheduler {
@@ -112,6 +117,9 @@ func newResolverScheduler(n int) *resolverScheduler {
 func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, usable bool) {
 	p := &s.paths[i]
 	p.inflight--
+	if len(s.autoRate) != 0 {
+		s.autoRate[i].observe(q.rateEpoch, usable)
+	}
 	if usable {
 		p.matchedOK++
 		elapsed := now.Sub(q.sent)
@@ -242,7 +250,11 @@ func (s *resolverScheduler) recordStart(now time.Time, i int, query resolverQuer
 	if _, ok := s.pending[key]; ok {
 		return i, false
 	}
-	s.pending[key] = resolverObservation{sent: now, poll: poll}
+	var epoch uint64
+	if len(s.autoRate) != 0 {
+		epoch = s.autoRate[i].record(now)
+	}
+	s.pending[key] = resolverObservation{sent: now, poll: poll, rateEpoch: epoch}
 	s.paths[i].inflight++
 	return i, true
 }
@@ -264,5 +276,13 @@ func (s *resolverScheduler) snapshot(now time.Time) []resolverPath {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expire(now)
-	return append([]resolverPath(nil), s.paths...)
+	paths := append([]resolverPath(nil), s.paths...)
+	for i := range s.pacing {
+		paths[i].pacingRate = s.pacing[i].rate
+		if len(s.autoRate) != 0 {
+			paths[i].rateIncreases = s.autoRate[i].increases
+			paths[i].rateDecreases = s.autoRate[i].decreases
+		}
+	}
+	return paths
 }

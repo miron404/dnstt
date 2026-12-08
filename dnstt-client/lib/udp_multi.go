@@ -100,6 +100,10 @@ func newPacedUDPConn(spec, rateSpec string) (*multiUDPConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if rateSpec == "auto" {
+		c.adaptive.configureAutoPacing(time.Now())
+		return c, nil
+	}
 	rates, err := parseResolverRates(rateSpec, len(c.resolvers))
 	if err != nil {
 		_ = c.Close()

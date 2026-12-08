@@ -86,6 +86,24 @@ congestion control. Too small a budget can increase latency, fill the
 KCP send queue and trigger retransmissions before a packet reaches the
 wire. The appropriate rate is resolver- and network-dependent.
 
+## Experimental automatic UDP pacing
+
+With `udp-policy=adaptive;udp-qps=auto` (separate PT arguments), the
+client starts each resolver at 32 queries/second and adjusts independently
+within 8–256 queries/second. It uses one-second send cohorts and waits for
+every tracked query in a cohort to receive feedback or expire before
+making a rate decision. A cohort with at least eight observations and
+15% or more unsuccessful transactions reduces the rate by 30%; a cohort
+with at most 5% unsuccessful transactions and at least 75% of the current
+rate in attempted queries increases it by 25% (at least four QPS).
+
+The rates and thresholds are experimental, not discovered hard limits.
+Unsuccessful DNS replies and timeouts are imperfect congestion signals;
+ordinary loss, resolver errors and server processing can also affect them.
+The algorithm does not increase its rate on sparse traffic. The original
+unpaced behavior and manually configured rates remain unchanged. The
+session diagnostics show the final rate and adjustment counts per path.
+
 ## Optional UDP session diagnostics
 
 Add `udp-stats=1` to a bridge's PT arguments to log a session summary

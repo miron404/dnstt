@@ -52,9 +52,9 @@ func (c *DNSPacketConn) logUDPStats() {
 		s.kcpSentBytes.Load(), s.kcpReceivedBytes.Load(), s.deferredPolls.Load())
 	if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 		for i, p := range multi.adaptive.snapshot(time.Now()) {
-			log.Printf("udp-stats resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d data_reply_ewma=%s poll_reply_ewma=%s",
+			log.Printf("udp-stats resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d data_reply_ewma=%s poll_reply_ewma=%s pacing_qps=%.1f rate_increases=%d rate_decreases=%d",
 				i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight,
-				p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond))
+				p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.pacingRate, p.rateIncreases, p.rateDecreases)
 		}
 	}
 }
