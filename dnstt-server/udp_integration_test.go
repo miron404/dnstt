@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -90,13 +91,35 @@ func awaitTestWorker(t *testing.T, done <-chan error, name string) {
 	}
 }
 
-func testEchoSession(ln *kcp.Listener, privkey []byte, mtu, size int, deadline time.Time) error {
+type kcpTestProfile struct {
+	name                      string
+	override                  bool
+	nodelay, interval, resend int
+}
+
+func (p kcpTestProfile) configure(conn *kcp.UDPSession, mtu int) bool {
+	if !turbotunnel.ConfigureKCP(conn, mtu) {
+		return false
+	}
+	if p.override {
+		conn.SetNoDelay(p.nodelay, p.interval, p.resend, 1)
+	}
+	return true
+}
+
+type udpTestChannel struct {
+	name                 string
+	queryDrop, replyDrop uint64
+	delay, jitter        time.Duration
+}
+
+func testEchoSession(ln *kcp.Listener, privkey []byte, mtu, size int, deadline time.Time, profile kcpTestProfile) error {
 	conn, err := ln.AcceptKCP()
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if !turbotunnel.ConfigureKCP(conn, mtu) {
+	if !profile.configure(conn, mtu) {
 		return fmt.Errorf("invalid server KCP MTU")
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
@@ -143,143 +166,166 @@ func testEchoSession(ln *kcp.Listener, privkey []byte, mtu, size int, deadline t
 }
 
 func TestUDPTransportRoundTrip(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		queryDrop uint64
-		replyDrop uint64
-		delay     time.Duration
-		jitter    time.Duration
-	}{
+	for _, tc := range []udpTestChannel{
 		{name: "clean"},
 		{name: "loss-and-jitter", queryDrop: 11, replyDrop: 13, delay: 15 * time.Millisecond, jitter: 10 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const size = 8 * 1024
-			deadline := time.Now().Add(45 * time.Second)
-			domain, err := dns.ParseName("t.example.com")
-			if err != nil {
-				t.Fatal(err)
-			}
-			privkey, err := noise.GeneratePrivkey()
-			if err != nil {
-				t.Fatal(err)
-			}
-			serverWire := &impairedUDP{
-				PacketConn: openTestUDP(t),
-				dropEvery:  tc.replyDrop,
-				delay:      tc.delay,
-				jitter:     tc.jitter,
-			}
-			defer serverWire.Close()
-			serverTunnel := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0)
-			defer serverTunnel.Close()
-			ln, err := kcp.ServeConn(nil, 0, 0, serverTunnel)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer ln.Close()
-			records := make(chan *record, 100)
-			recvDone, sendDone := make(chan error, 1), make(chan error, 1)
-			maxPayload := computeMaxEncodedPayload(maxUDPPayload)
-			go func() {
-				defer close(records)
-				recvDone <- recvLoop(domain, serverWire, serverTunnel, records)
-			}()
-			go func() {
-				sendDone <- sendLoop(serverWire, serverTunnel, records, maxPayload)
-			}()
-			defer func() {
-				_ = serverWire.Close()
-				awaitTestWorker(t, recvDone, "DNS server receiver")
-				awaitTestWorker(t, sendDone, "DNS server sender")
-			}()
-
-			echoDone := make(chan error, 1)
-			go func() {
-				echoDone <- testEchoSession(ln, privkey, maxPayload-2, size, deadline)
-			}()
-
-			clientWire := &impairedUDP{
-				PacketConn: openTestUDP(t),
-				dropEvery:  tc.queryDrop,
-				delay:      tc.delay,
-				jitter:     tc.jitter,
-			}
-			defer clientWire.Close()
-			remote := serverWire.LocalAddr()
-			dnsConn := client.NewDNSPacketConn(clientWire, remote, domain)
-			defer dnsConn.Close()
-			conn, err := kcp.NewConn2(remote, nil, 0, 0, dnsConn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			// Client MTU for t.example.com: DNS name capacity 147 bytes
-			// minus the 8-byte ID, 2 length prefixes and 3 padding bytes.
-			if !turbotunnel.ConfigureKCP(conn, 134) {
-				t.Fatal("invalid client KCP MTU")
-			}
-			if err := conn.SetDeadline(deadline); err != nil {
-				t.Fatal(err)
-			}
-			handshakeStart := time.Now()
-			rw, err := noise.NewClient(conn, noise.PubkeyFromPrivkey(privkey))
-			if err != nil {
-				t.Fatal(err)
-			}
-			handshake := time.Since(handshakeStart)
-			cfg := smux.DefaultConfig()
-			cfg.Version = 2
-			cfg.KeepAliveTimeout = idleTimeout
-			cfg.MaxStreamBuffer = 1024 * 1024
-			sess, err := smux.Client(rw, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer sess.Close()
-			stream, err := sess.OpenStream()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer stream.Close()
-			if err := stream.SetDeadline(deadline); err != nil {
-				t.Fatal(err)
-			}
-
-			payload := make([]byte, size)
-			for i := range payload {
-				payload[i] = byte(i*31 + i/251)
-			}
-			start := time.Now()
-			if n, err := stream.Write(payload); err != nil || n != len(payload) {
-				t.Fatalf("client write: %d/%d: %v", n, len(payload), err)
-			}
-			echo := make([]byte, size)
-			if _, err := io.ReadFull(stream, echo); err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(payload, echo) {
-				t.Fatal("echo data corruption")
-			}
-			elapsed := time.Since(start)
-			queries, replies := clientWire.writes.Load(), serverWire.writes.Load()
-			queryDrops, replyDrops := clientWire.drops.Load(), serverWire.drops.Load()
-			if tc.queryDrop != 0 && (queryDrops == 0 || replyDrops == 0) {
-				t.Fatal("loss scenario did not exercise both directions")
-			}
-			t.Logf("handshake=%s transfer=%s useful_bytes=%d queries=%d responses=%d query_drops=%d response_drops=%d goodput_KiB_s=%.2f",
-				handshake, elapsed, 2*size, queries, replies, queryDrops, replyDrops, float64(2*size)/1024/elapsed.Seconds())
-			if _, err := stream.Write([]byte{1}); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case err := <-echoDone:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("server did not receive echo acknowledgement")
-			}
+			runUDPTransportRoundTrip(t, tc, kcpTestProfile{name: "production"}, 8*1024)
 		})
+	}
+}
+
+// This longer experiment is opt-in. It compares alternatives without
+// changing the production defaults or enforcing noisy timing thresholds.
+func TestUDPTransportKCPProfiles(t *testing.T) {
+	if os.Getenv("DNSTT_KCP_EXPERIMENT") != "1" {
+		t.Skip("set DNSTT_KCP_EXPERIMENT=1 to compare KCP profiles")
+	}
+	channels := []udpTestChannel{
+		{name: "loss-and-jitter", queryDrop: 11, replyDrop: 13, delay: 15 * time.Millisecond, jitter: 10 * time.Millisecond},
+		{name: "reordering", delay: 20 * time.Millisecond, jitter: 40 * time.Millisecond},
+		{name: "slow-loss", queryDrop: 17, replyDrop: 19, delay: 80 * time.Millisecond, jitter: 40 * time.Millisecond},
+	}
+	profiles := []kcpTestProfile{
+		{name: "production"},
+		{name: "fast-resend-2", override: true, nodelay: 0, interval: 10, resend: 2},
+		{name: "nodelay-resend-2", override: true, nodelay: 1, interval: 10, resend: 2},
+	}
+	for _, tc := range channels {
+		for _, profile := range profiles {
+			t.Run(tc.name+"/"+profile.name, func(t *testing.T) {
+				runUDPTransportRoundTrip(t, tc, profile, 32*1024)
+			})
+		}
+	}
+}
+
+func runUDPTransportRoundTrip(t *testing.T, tc udpTestChannel, profile kcpTestProfile, size int) {
+	t.Helper()
+	deadline := time.Now().Add(45 * time.Second)
+	domain, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	privkey, err := noise.GeneratePrivkey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverWire := &impairedUDP{
+		PacketConn: openTestUDP(t),
+		dropEvery:  tc.replyDrop,
+		delay:      tc.delay,
+		jitter:     tc.jitter,
+	}
+	defer serverWire.Close()
+	serverTunnel := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0)
+	defer serverTunnel.Close()
+	ln, err := kcp.ServeConn(nil, 0, 0, serverTunnel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	records := make(chan *record, 100)
+	recvDone, sendDone := make(chan error, 1), make(chan error, 1)
+	maxPayload := computeMaxEncodedPayload(maxUDPPayload)
+	go func() {
+		defer close(records)
+		recvDone <- recvLoop(domain, serverWire, serverTunnel, records)
+	}()
+	go func() {
+		sendDone <- sendLoop(serverWire, serverTunnel, records, maxPayload)
+	}()
+	defer func() {
+		_ = serverWire.Close()
+		awaitTestWorker(t, recvDone, "DNS server receiver")
+		awaitTestWorker(t, sendDone, "DNS server sender")
+	}()
+
+	echoDone := make(chan error, 1)
+	go func() {
+		echoDone <- testEchoSession(ln, privkey, maxPayload-2, size, deadline, profile)
+	}()
+
+	clientWire := &impairedUDP{
+		PacketConn: openTestUDP(t),
+		dropEvery:  tc.queryDrop,
+		delay:      tc.delay,
+		jitter:     tc.jitter,
+	}
+	defer clientWire.Close()
+	remote := serverWire.LocalAddr()
+	dnsConn := client.NewDNSPacketConn(clientWire, remote, domain)
+	defer dnsConn.Close()
+	conn, err := kcp.NewConn2(remote, nil, 0, 0, dnsConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Client MTU for t.example.com: DNS name capacity 147 bytes
+	// minus the 8-byte ID, 2 length prefixes and 3 padding bytes.
+	if !profile.configure(conn, 134) {
+		t.Fatal("invalid client KCP MTU")
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	handshakeStart := time.Now()
+	rw, err := noise.NewClient(conn, noise.PubkeyFromPrivkey(privkey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handshake := time.Since(handshakeStart)
+	cfg := smux.DefaultConfig()
+	cfg.Version = 2
+	cfg.KeepAliveTimeout = idleTimeout
+	cfg.MaxStreamBuffer = 1024 * 1024
+	sess, err := smux.Client(rw, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	stream, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if err := stream.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := make([]byte, size)
+	for i := range payload {
+		payload[i] = byte(i*31 + i/251)
+	}
+	start := time.Now()
+	if n, err := stream.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("client write: %d/%d: %v", n, len(payload), err)
+	}
+	echo := make([]byte, size)
+	if _, err := io.ReadFull(stream, echo); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(payload, echo) {
+		t.Fatal("echo data corruption")
+	}
+	elapsed := time.Since(start)
+	queries, replies := clientWire.writes.Load(), serverWire.writes.Load()
+	queryDrops, replyDrops := clientWire.drops.Load(), serverWire.drops.Load()
+	if tc.queryDrop != 0 && (queryDrops == 0 || replyDrops == 0) {
+		t.Fatal("loss scenario did not exercise both directions")
+	}
+	t.Logf("handshake=%s transfer=%s useful_bytes=%d queries=%d responses=%d query_drops=%d response_drops=%d goodput_KiB_s=%.2f",
+		handshake, elapsed, 2*size, queries, replies, queryDrops, replyDrops, float64(2*size)/1024/elapsed.Seconds())
+	if _, err := stream.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-echoDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not receive echo acknowledgement")
 	}
 }
