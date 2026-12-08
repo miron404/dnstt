@@ -24,6 +24,7 @@ type udpSessionStats struct {
 	kcpReceivedBytes atomic.Uint64
 	deferredPolls    atomic.Uint64
 	pacedPollDeferrals atomic.Uint64
+	kcpWire kcpWireStats
 }
 
 func (s *udpSessionStats) recordSend(packetLen, written int, err error) {
@@ -54,7 +55,10 @@ func (c *DNSPacketConn) logUDPStats() {
 		s.queryWireBytes.Load(), s.replies.Load(), s.replyWireBytes.Load(), s.parseErrors.Load(), s.noPacketReplies.Load(),
 		s.kcpSentBytes.Load(), s.kcpReceivedBytes.Load(), s.deferredPolls.Load(), s.pacedPollDeferrals.Load())
 	in, out := c.QueuePacketConn.QueueDrops()
-	log.Printf("udp-stats local_incoming_queue_drops=%d local_outgoing_queue_drops=%d", in, out)
+	_, peak := c.OutgoingQueueDepth(c.peer)
+	log.Printf("udp-stats local_incoming_queue_drops=%d local_outgoing_queue_drops=%d queue_peak=%d", in, out, peak)
+	log.Printf("udp-stats kcp_push_segments=%d kcp_repeated_push=%d kcp_ack_segments=%d kcp_ack_only_queries=%d kcp_wire_parse_errors=%d",
+		s.kcpWire.push.Load(), s.kcpWire.repeated.Load(), s.kcpWire.ack.Load(), s.kcpWire.ackOnly.Load(), s.kcpWire.invalid.Load())
 	if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 		if multi.isPaced() {
 			log.Printf("udp-stats paced_waits=%d paced_wait_total=%s paced_wait_max=%s", multi.pacedWaits.Load(), time.Duration(multi.pacedWaitNanos.Load()).Round(time.Millisecond), time.Duration(multi.pacedMaxWaitNanos.Load()).Round(time.Millisecond))
@@ -94,12 +98,12 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 				elapsed := now.Sub(last).Seconds()
 				in, out := c.QueueDrops()
 				depth, peak := c.OutgoingQueueDepth(c.peer)
-				log.Printf("udp-stats sample=1 session=%08x elapsed=%s interval=%.3f query_qps=%.2f reply_qps=%.2f data_queries=%d empty_queries=%d replies=%d kcp_sent_bytes=%d kcp_received_bytes=%d local_incoming_queue_drops=%d local_outgoing_queue_drops=%d queue_depth=%d queue_peak=%d kcp_srtt_ms=%d kcp_rto_ms=%d",
+				log.Printf("udp-stats sample=1 session=%08x elapsed=%s interval=%.3f query_qps=%.2f reply_qps=%.2f data_queries=%d empty_queries=%d replies=%d kcp_sent_bytes=%d kcp_received_bytes=%d local_incoming_queue_drops=%d local_outgoing_queue_drops=%d queue_depth=%d queue_peak=%d kcp_srtt_ms=%d kcp_rto_ms=%d kcp_push_segments=%d kcp_repeated_push=%d kcp_ack_segments=%d kcp_ack_only_queries=%d",
 					conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), elapsed, float64(queries-previousQueries)/elapsed, float64(replies-previousReplies)/elapsed,
 					s.dataQueries.Load(), s.emptyQueries.Load(), replies, s.kcpSentBytes.Load(), s.kcpReceivedBytes.Load(),
-					in, out, depth, peak, conn.GetSRTT(), conn.GetRTO())
+					in, out, depth, peak, conn.GetSRTT(), conn.GetRTO(), s.kcpWire.push.Load(), s.kcpWire.repeated.Load(), s.kcpWire.ack.Load(), s.kcpWire.ackOnly.Load())
 				if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
-					for i, p := range multi.adaptive.snapshot(now) {
+					for i, p := range multi.adaptive.peekPaths() {
 						log.Printf("udp-stats sample=1 session=%08x elapsed=%s resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d pacing_qps=%.1f data_reply_ewma=%s poll_reply_ewma=%s",
 							conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight, p.pacingRate,
 							p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond))

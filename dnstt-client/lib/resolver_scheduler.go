@@ -286,6 +286,18 @@ func (s *resolverScheduler) snapshot(now time.Time) []resolverPath {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expire(now)
+	return s.copyPathsLocked()
+}
+
+// peekPaths is read-only: periodic diagnostics must not change the
+// timing of resolver expiry or the automatic rate controller.
+func (s *resolverScheduler) peekPaths() []resolverPath {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.copyPathsLocked()
+}
+
+func (s *resolverScheduler) copyPathsLocked() []resolverPath {
 	paths := append([]resolverPath(nil), s.paths...)
 	for i := range s.pacing {
 		paths[i].pacingRate = s.pacing[i].rate

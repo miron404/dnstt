@@ -134,7 +134,12 @@ For time-series measurements set `udp-stats-interval=2s` (1s to 1m;
 implicitly enables diagnostics). Cumulative samples include actual query
 and reply rates over each interval, local queue depth and observed peak,
 KCP SRTT/RTO, and per-resolver feedback/rate estimates.
-KCP RTT includes transport queueing; it is not raw DNS RTT.
+KCP RTT includes transport queueing; it is not raw DNS RTT. Diagnostics
+also count outgoing KCP PUSH segments, repeated PUSH sequence numbers
+observed on successful DNS sends, ACK segments and ACK-only queries.
+Repeated PUSH detection uses a bounded 4096-sequence history; it is not
+KCP's exact internal retransmission count and does not include dropped
+packets that never reached the DNS socket.
 
 For controlled KCP/pacing comparisons, `udp-kcp-window=16` changes the
 client send window only, within 8–64 segments. The default 64 and receive

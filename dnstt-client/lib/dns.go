@@ -432,6 +432,9 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	}
 	if c.stats != nil {
 		c.stats.recordSend(len(p), written, err)
+		if err == nil && len(p) > 0 {
+			c.stats.kcpWire.observe(p)
+		}
 	}
 	if err != nil && tracked {
 		c.pollWindow.finish(key)

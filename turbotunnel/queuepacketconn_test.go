@@ -105,3 +105,21 @@ func TestQueueDropsCountsOnlyFullQueues(t *testing.T) {
 		t.Fatalf("closed queue changed overflow counts: %d, %d", in, out)
 	}
 }
+
+func TestOutgoingQueueDepthAndPeak(t *testing.T) {
+	c := NewQueuePacketConn(DummyAddr{}, 0)
+	defer c.Close()
+	addr := DummyAddr{}
+	for i := 0; i < QueueSize; i++ {
+		if _, err := c.WriteTo([]byte{1}, addr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if depth, peak := c.OutgoingQueueDepth(addr); depth != QueueSize || peak != QueueSize {
+		t.Fatalf("depth/peak = %d/%d; want %d", depth, peak, QueueSize)
+	}
+	<-c.OutgoingQueue(addr)
+	if depth, peak := c.OutgoingQueueDepth(addr); depth != QueueSize-1 || peak != QueueSize {
+		t.Fatalf("depth/peak after dequeue = %d/%d", depth, peak)
+	}
+}
