@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"www.bamsoftware.com/git/dnstt.git/dns"
 	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
 )
 
@@ -95,7 +96,21 @@ func (c *multiUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 		return c.WriteToUDPAddrPort(p, c.resolvers[i])
 	}
 	key, valid := resolverDNSKey(p, false)
-	i, tracked := c.adaptive.start(time.Now(), key, valid)
+	return c.writeTracked(p, key, valid, false)
+}
+
+// writeDNSQuery receives metadata already available at the DNS encoding
+// layer, avoiding an extra wire parse on the managed PT send path.
+func (c *multiUDPConn) writeDNSQuery(p []byte, query *dns.Message, poll bool) (int, error) {
+	if c.adaptive == nil {
+		return c.WriteTo(p, nil)
+	}
+	key, valid := messageQueryKey(query)
+	return c.writeTracked(p, key, valid, poll)
+}
+
+func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll bool) (int, error) {
+	i, tracked := c.adaptive.start(time.Now(), key, valid, poll)
 	n, err := c.WriteToUDPAddrPort(p, c.resolvers[i])
 	if err != nil && tracked {
 		c.adaptive.finish(time.Now(), i, key, false)

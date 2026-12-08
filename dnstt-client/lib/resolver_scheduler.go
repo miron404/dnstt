@@ -66,8 +66,14 @@ func resolverDNSReply(p []byte) (key resolverQueryKey, valid, usable bool) {
 	return
 }
 
+type resolverObservation struct {
+	sent time.Time
+	poll bool
+}
+
 type resolverPath struct {
-	latency       time.Duration
+	latency       time.Duration // reply latency for queries carrying KCP packets
+	pollLatency   time.Duration // includes any server hold on empty polls
 	success       float64
 	inflight      int
 	failures      int
@@ -82,7 +88,7 @@ type resolverPath struct {
 type resolverScheduler struct {
 	mu        sync.Mutex
 	paths     []resolverPath
-	pending   map[resolverPendingKey]time.Time
+	pending   map[resolverPendingKey]resolverObservation
 	lastSweep time.Time
 	next      int
 }
@@ -90,7 +96,7 @@ type resolverScheduler struct {
 func newResolverScheduler(n int) *resolverScheduler {
 	s := &resolverScheduler{
 		paths:   make([]resolverPath, n),
-		pending: make(map[resolverPendingKey]time.Time),
+		pending: make(map[resolverPendingKey]resolverObservation),
 	}
 	for i := range s.paths {
 		s.paths[i].success = 1
@@ -98,19 +104,23 @@ func newResolverScheduler(n int) *resolverScheduler {
 	return s
 }
 
-func (s *resolverScheduler) update(now time.Time, i int, sent time.Time, usable bool) {
+func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, usable bool) {
 	p := &s.paths[i]
 	p.inflight--
 	if usable {
-		elapsed := now.Sub(sent)
+		elapsed := now.Sub(q.sent)
 		p.lastSuccess = now
 		p.success = 0.8*p.success + 0.2
 		p.failures = 0
 		p.cooldownUntil = time.Time{}
-		if p.latency == 0 {
-			p.latency = max(elapsed, time.Millisecond)
+		latency := &p.latency
+		if q.poll {
+			latency = &p.pollLatency
+		}
+		if *latency == 0 {
+			*latency = max(elapsed, time.Millisecond)
 		} else {
-			p.latency = (7*p.latency + max(elapsed, time.Millisecond)) / 8
+			*latency = (7 * *latency + max(elapsed, time.Millisecond)) / 8
 		}
 		return
 	}
@@ -118,7 +128,7 @@ func (s *resolverScheduler) update(now time.Time, i int, sent time.Time, usable 
 	// Old requests may time out after the resolver has returned fresh
 	// usable replies. Count the loss in the EWMA, but do not mistake it
 	// for a consecutive outage of a demonstrably working path.
-	if !p.lastSuccess.IsZero() && sent.Before(p.lastSuccess) {
+	if !p.lastSuccess.IsZero() && q.sent.Before(p.lastSuccess) {
 		return
 	}
 	p.failures++
@@ -132,18 +142,29 @@ func (s *resolverScheduler) expire(now time.Time) {
 		return
 	}
 	s.lastSweep = now
-	for key, sent := range s.pending {
-		if now.Sub(sent) >= resolverFeedbackTimeout {
+	for key, q := range s.pending {
+		if now.Sub(q.sent) >= resolverFeedbackTimeout {
 			delete(s.pending, key)
-			s.update(now, key.path, sent, false)
+			s.update(now, key.path, q, false)
 		}
 	}
 }
 
 // choose prefers the earliest predicted useful answer while maintaining
 // exploration of idle paths. No path is permanently blacklisted.
-func (s *resolverScheduler) choose(now time.Time) int {
+func (s *resolverScheduler) choose(now time.Time, poll bool) int {
 	n := len(s.paths)
+	// Once a working path exists, keep at most one outstanding probe on
+	// an unverified or recovering path. If nothing is verified, allow all
+	// paths to make progress so bootstrap cannot get stuck.
+	verified := false
+	for i := range s.paths {
+		p := &s.paths[i]
+		if !p.lastSuccess.IsZero() && p.failures < 3 && !now.Before(p.cooldownUntil) {
+			verified = true
+			break
+		}
+	}
 	best := -1
 	var bestScore float64
 	for offset := 0; offset < n; offset++ {
@@ -152,10 +173,16 @@ func (s *resolverScheduler) choose(now time.Time) int {
 		if now.Before(p.cooldownUntil) {
 			continue
 		}
+		if verified && (p.lastSuccess.IsZero() || p.failures >= 3) && p.inflight > 0 {
+			continue
+		}
 		if p.inflight == 0 && (p.lastAttempt.IsZero() || now.Sub(p.lastAttempt) >= resolverProbeInterval) {
 			return i
 		}
 		latency := p.latency
+		if poll && p.pollLatency != 0 {
+			latency = p.pollLatency
+		}
 		if latency == 0 {
 			latency = resolverInitialLatency
 		}
@@ -177,11 +204,11 @@ func (s *resolverScheduler) choose(now time.Time) int {
 	return best
 }
 
-func (s *resolverScheduler) start(now time.Time, query resolverQueryKey, valid bool) (int, bool) {
+func (s *resolverScheduler) start(now time.Time, query resolverQueryKey, valid, poll bool) (int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expire(now)
-	i := s.choose(now)
+	i := s.choose(now, poll)
 	s.next = (i + 1) % len(s.paths)
 	s.paths[i].lastAttempt = now
 	if !valid || len(s.pending) >= resolverMaxPending {
@@ -191,7 +218,7 @@ func (s *resolverScheduler) start(now time.Time, query resolverQueryKey, valid b
 	if _, ok := s.pending[key]; ok {
 		return i, false
 	}
-	s.pending[key] = now
+	s.pending[key] = resolverObservation{sent: now, poll: poll}
 	s.paths[i].inflight++
 	return i, true
 }
@@ -200,8 +227,8 @@ func (s *resolverScheduler) finish(now time.Time, i int, query resolverQueryKey,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := resolverPendingKey{i, query}
-	if sent, ok := s.pending[key]; ok {
+	if q, ok := s.pending[key]; ok {
 		delete(s.pending, key)
-		s.update(now, i, sent, usable)
+		s.update(now, i, q, usable)
 	}
 }

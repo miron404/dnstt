@@ -394,7 +394,11 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 			tracked = c.pollWindow.start(time.Now(), key)
 		}
 	}
-	_, err = transport.WriteTo(buf, addr)
+	if multi, ok := transport.(*multiUDPConn); ok {
+		_, err = multi.writeDNSQuery(buf, query, len(p) == 0)
+	} else {
+		_, err = transport.WriteTo(buf, addr)
+	}
 	if err != nil && tracked {
 		c.pollWindow.finish(key)
 	}

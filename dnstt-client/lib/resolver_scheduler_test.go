@@ -12,7 +12,7 @@ func TestResolverSchedulerCorrelation(t *testing.T) {
 	s := newResolverScheduler(2)
 	now := time.Unix(100, 0)
 	q := resolverQueryKey{42, "a.t.example.com"}
-	i, ok := s.start(now, q, true)
+	i, ok := s.start(now, q, true, false)
 	if i != 0 || !ok {
 		t.Fatalf("first query: %d %v", i, ok)
 	}
@@ -35,22 +35,22 @@ func TestResolverSchedulerTimeoutAndRecovery(t *testing.T) {
 	// second path. Set up the state explicitly to avoid timing randomness.
 	for i := 0; i < 3; i++ {
 		q := resolverQueryKey{uint16(i), "a"}
-		s.pending[resolverPendingKey{0, q}] = now
+		s.pending[resolverPendingKey{0, q}] = resolverObservation{sent: now}
 		s.paths[0].inflight++
 	}
 	q := resolverQueryKey{4, "b"}
-	s.pending[resolverPendingKey{1, q}] = now
+	s.pending[resolverPendingKey{1, q}] = resolverObservation{sent: now}
 	s.paths[1].inflight++
 	s.paths[1].lastAttempt = now
 	s.finish(now.Add(100*time.Millisecond), 1, q, true)
 	now = now.Add(resolverFeedbackTimeout)
-	i, _ := s.start(now, resolverQueryKey{5, "c"}, true)
+	i, _ := s.start(now, resolverQueryKey{5, "c"}, true, false)
 	if i != 1 || s.paths[0].inflight != 0 || s.paths[0].failures != 3 {
 		t.Fatalf("failed path was not cooled down: %d %+v", i, s.paths[0])
 	}
 	s.finish(now.Add(100*time.Millisecond), 1, resolverQueryKey{5, "c"}, true)
 	now = now.Add(resolverCooldown)
-	i, _ = s.start(now, resolverQueryKey{6, "d"}, true)
+	i, _ = s.start(now, resolverQueryKey{6, "d"}, true, false)
 	if i != 0 {
 		t.Fatalf("cooled path was not re-probed: %d", i)
 	}
@@ -65,16 +65,16 @@ func TestResolverSchedulerBoundedAndNeverAllExcluded(t *testing.T) {
 	now := time.Unix(100, 0)
 	s.paths[0].cooldownUntil = now.Add(time.Second)
 	s.paths[1].cooldownUntil = now.Add(2*time.Second)
-	if i := s.choose(now); i != 0 {
+	if i := s.choose(now, false); i != 0 {
 		t.Fatalf("all-cooldown fallback = %d", i)
 	}
 	for i := 0; i < resolverMaxPending+20; i++ {
-		s.start(now, resolverQueryKey{uint16(i), fmt.Sprint(i)}, true)
+		s.start(now, resolverQueryKey{uint16(i), fmt.Sprint(i)}, true, false)
 	}
 	if len(s.pending) != resolverMaxPending {
 		t.Fatalf("pending map length = %d", len(s.pending))
 	}
-	s.start(now.Add(resolverFeedbackTimeout), resolverQueryKey{1, "new"}, true)
+	s.start(now.Add(resolverFeedbackTimeout), resolverQueryKey{1, "new"}, true, false)
 	if len(s.pending) != 1 {
 		t.Fatalf("expired transactions were retained: %d", len(s.pending))
 	}
@@ -122,11 +122,11 @@ func TestResolverSchedulerOldTimeoutDoesNotSuspendWorkingPath(t *testing.T) {
 	s := newResolverScheduler(1)
 	start := time.Unix(100, 0)
 	for i := 0; i < 4; i++ {
-		s.start(start, resolverQueryKey{uint16(i), "old"}, true)
+		s.start(start, resolverQueryKey{uint16(i), "old"}, true, false)
 	}
 	s.finish(start.Add(time.Second), 0, resolverQueryKey{3, "old"}, true)
 	now := start.Add(resolverFeedbackTimeout)
-	s.start(now, resolverQueryKey{5, "new"}, true)
+	s.start(now, resolverQueryKey{5, "new"}, true, false)
 	p := &s.paths[0]
 	if p.failures != 0 || !p.cooldownUntil.IsZero() || p.success >= 1 {
 		t.Fatalf("old losses should lower success but not suspend working path: %+v", p)
@@ -136,10 +136,63 @@ func TestResolverSchedulerOldTimeoutDoesNotSuspendWorkingPath(t *testing.T) {
 	s.finish(now, 0, resolverQueryKey{5, "new"}, false)
 	for i := 0; i < 2; i++ {
 		q := resolverQueryKey{uint16(6 + i), "new"}
-		s.start(now, q, true)
+		s.start(now, q, true, false)
 		s.finish(now, 0, q, false)
 	}
 	if p.failures != 3 || !p.cooldownUntil.After(now) {
 		t.Fatalf("new failures did not trigger cooldown: %+v", p)
+	}
+}
+
+func TestResolverSchedulerSeparatesQueryClasses(t *testing.T) {
+	s := newResolverScheduler(2)
+	now := time.Unix(100, 0)
+	// The first path is faster for data, but its empty polls are held
+	// longer. A poll response must not overwrite data reply latency.
+	for i, dataLatency := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond} {
+		key := resolverPendingKey{i, resolverQueryKey{uint16(i), "data"}}
+		s.pending[key] = resolverObservation{sent: now}
+		s.paths[i].inflight++
+		s.finish(now.Add(dataLatency), i, key.resolverQueryKey, true)
+	}
+	for i, pollLatency := range []time.Duration{time.Second, 200 * time.Millisecond} {
+		key := resolverPendingKey{i, resolverQueryKey{uint16(i), "poll"}}
+		s.pending[key] = resolverObservation{sent: now, poll: true}
+		s.paths[i].inflight++
+		s.finish(now.Add(pollLatency), i, key.resolverQueryKey, true)
+		s.paths[i].lastAttempt = now.Add(time.Second)
+	}
+	now = now.Add(time.Second)
+	if s.paths[0].latency != 20*time.Millisecond || s.paths[0].pollLatency != time.Second {
+		t.Fatalf("mixed query-class latency: %+v", s.paths[0])
+	}
+	if i := s.choose(now, false); i != 0 {
+		t.Fatalf("data selected path %d, want 0", i)
+	}
+	if i := s.choose(now, true); i != 1 {
+		t.Fatalf("poll selected path %d, want 1", i)
+	}
+}
+
+func TestResolverSchedulerBoundsUnverifiedProbes(t *testing.T) {
+	s := newResolverScheduler(2)
+	now := time.Unix(100, 0)
+	s.paths[0].lastSuccess = now
+	s.paths[0].lastAttempt = now
+	s.paths[0].latency = time.Second
+	i, _ := s.start(now, resolverQueryKey{1, "probe"}, true, false)
+	if i != 1 {
+		t.Fatalf("unverified path was not probed: %d", i)
+	}
+	for j := 0; j < 20; j++ {
+		i, _ := s.start(now, resolverQueryKey{uint16(j+2), "data"}, true, false)
+		if i != 0 {
+			t.Fatalf("sent extra work to unverified path: %d", i)
+		}
+	}
+	// Without a verified path, the probe rule cannot prevent progress.
+	s.paths[0].lastSuccess = time.Time{}
+	if i := s.choose(now, false); i != 1 {
+		t.Fatalf("bootstrap fallback did not choose usable path: %d", i)
 	}
 }

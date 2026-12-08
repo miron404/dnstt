@@ -34,7 +34,9 @@ Set the optional bridge argument `udp-policy=adaptive` alongside the
 UDP resolver list. The default `round-robin` behavior is unchanged.
 Adaptive selection uses matched DNS transactions (resolver endpoint,
 ID and case-insensitive question name) to estimate reply latency, recent
-success rate, and outstanding work. Three consecutive unsuccessful
+success rate, and outstanding work. Empty poll and KCP-carrying query
+latencies are tracked separately, and unverified paths have at most one
+outstanding probe while a verified path remains available. Three consecutive unsuccessful
 transactions temporarily cool down a path; paths are periodically
 retested, and the last usable path is never permanently excluded.
 Queries are never duplicated and late or unmatched replies are still
