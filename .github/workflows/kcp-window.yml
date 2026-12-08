@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [echo32, echo128, download32]
+        scenario: [echo32, echo128, download32, rtt200, rtt600, rtt1000, asymmetric-loss, download600]
     steps:
       - uses: actions/checkout@v4
         with:

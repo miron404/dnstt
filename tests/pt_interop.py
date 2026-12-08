@@ -45,7 +45,7 @@ class EchoServer(socketserver.ThreadingTCPServer):
 
 class Relay:
     def __init__(self, server, dead=False, rate=0, burst=16, delay=0,
-                 rate_after=None, change_after=0, drop_every=0):
+                 rate_after=None, change_after=0, drop_every=0, reply_delay=None):
         self.server = server
         self.dead = dead
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -62,6 +62,7 @@ class Relay:
         self.tokens = float(burst)
         self.refill = time.monotonic()
         self.delay = delay
+        self.reply_delay = delay if reply_delay is None else reply_delay
         self.rate_drops = 0
         self.random_drops = 0
         self.drop_every = drop_every
@@ -103,12 +104,12 @@ class Relay:
         self.tokens -= 1
         return True
 
-    def forward(self, data, addr):
-        if not self.delay:
+    def forward(self, data, addr, delay):
+        if not delay:
             self.sock.sendto(data, addr)
             return
         self.sequence += 1
-        heapq.heappush(self.scheduled, (time.monotonic() + self.delay, self.sequence, data, addr))
+        heapq.heappush(self.scheduled, (time.monotonic() + delay, self.sequence, data, addr))
 
     def run(self):
         peer = None
@@ -127,12 +128,12 @@ class Relay:
                 if addr == self.server:
                     self.replies += 1
                     if peer is not None and not self.dead:
-                        self.forward(data, peer)
+                        self.forward(data, peer, self.reply_delay)
                 else:
                     self.queries += 1
                     peer = addr
                     if not self.dead and self.allow_query(time.monotonic()):
-                        self.forward(data, self.server)
+                        self.forward(data, self.server, self.delay)
         except OSError as err:
             self.error = err
 
@@ -339,9 +340,19 @@ def run_auto_pacing_experiments(socks_address, pubkey, server_address, scenario)
 
 
 def run_window_experiments(socks_address, pubkey, server_address, scenario):
-    rate = 128 if scenario == "echo128" else 32
-    download = scenario == "download32"
-    relay = {"rate": rate, "burst": 8, "delay": 0.04}
+    scenarios = {
+        "echo32": (32, 0.04, 0.04, 0, False),
+        "echo128": (128, 0.04, 0.04, 0, False),
+        "download32": (32, 0.04, 0.04, 0, True),
+        "rtt200": (128, 0.10, 0.10, 0, False),
+        "rtt600": (128, 0.30, 0.30, 0, False),
+        "rtt1000": (64, 0.50, 0.50, 0, False),
+        "asymmetric-loss": (64, 0.04, 0.26, 19, False),
+        "download600": (128, 0.30, 0.30, 0, True),
+    }
+    rate, delay, reply_delay, drop_every, download = scenarios[scenario]
+    relay = {"rate": rate, "burst": 8, "delay": delay,
+             "reply_delay": reply_delay, "drop_every": drop_every}
     for trial in range(2):
         windows = [64, 32, 16, 8] if trial == 0 else [8, 16, 32, 64]
         for window in windows:
@@ -359,7 +370,7 @@ def main():
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--resolver-experiment", action="store_true")
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
-    parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32"])
+    parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -372,7 +383,7 @@ def main():
             check=True, timeout=10,
         )
         pubkey = public.read_text().strip()
-        handler = DownloadHandler if args.window_scenario == "download32" else EchoHandler
+        handler = DownloadHandler if args.window_scenario in ("download32", "download600") else EchoHandler
         with EchoServer(("127.0.0.1", 0), handler) as echo:
             worker = threading.Thread(target=echo.serve_forever, daemon=True)
             worker.start()
