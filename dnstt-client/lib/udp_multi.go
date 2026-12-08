@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
 )
@@ -16,8 +17,9 @@ import (
 type multiUDPConn struct {
 	*net.UDPConn
 	resolvers []netip.AddrPort
-	allowed   map[netip.AddrPort]struct{}
+	allowed   map[netip.AddrPort]int
 	next      atomic.Uint64
+	adaptive  *resolverScheduler
 }
 
 func normalizeResolver(addr netip.AddrPort) netip.AddrPort {
@@ -70,17 +72,35 @@ func newMultiUDPConn(spec string) (*multiUDPConn, error) {
 	c := &multiUDPConn{
 		UDPConn:   conn,
 		resolvers: resolvers,
-		allowed:   make(map[netip.AddrPort]struct{}, len(resolvers)),
+		allowed:   make(map[netip.AddrPort]int, len(resolvers)),
 	}
-	for _, addr := range resolvers {
-		c.allowed[addr] = struct{}{}
+	for i, addr := range resolvers {
+		c.allowed[addr] = i
 	}
 	return c, nil
 }
 
+func newAdaptiveUDPConn(spec string) (*multiUDPConn, error) {
+	c, err := newMultiUDPConn(spec)
+	if err != nil {
+		return nil, err
+	}
+	c.adaptive = newResolverScheduler(len(c.resolvers))
+	return c, nil
+}
+
 func (c *multiUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	i := (c.next.Add(1) - 1) % uint64(len(c.resolvers))
-	return c.WriteToUDPAddrPort(p, c.resolvers[i])
+	if c.adaptive == nil {
+		i := (c.next.Add(1) - 1) % uint64(len(c.resolvers))
+		return c.WriteToUDPAddrPort(p, c.resolvers[i])
+	}
+	key, valid := resolverDNSKey(p, false)
+	i, tracked := c.adaptive.start(time.Now(), key, valid)
+	n, err := c.WriteToUDPAddrPort(p, c.resolvers[i])
+	if err != nil && tracked {
+		c.adaptive.finish(time.Now(), i, key, false)
+	}
+	return n, err
 }
 
 func (c *multiUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -89,7 +109,12 @@ func (c *multiUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if err != nil {
 			return n, nil, err
 		}
-		if _, ok := c.allowed[normalizeResolver(addr)]; ok {
+		if i, ok := c.allowed[normalizeResolver(addr)]; ok {
+			if c.adaptive != nil {
+				if key, valid, usable := resolverDNSReply(p[:n]); valid {
+					c.adaptive.finish(time.Now(), i, key, usable)
+				}
+			}
 			return n, turbotunnel.DummyAddr{}, nil
 		}
 	}

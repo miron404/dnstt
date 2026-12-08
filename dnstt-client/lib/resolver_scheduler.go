@@ -1,0 +1,198 @@
+package dnstt_client
+
+import (
+	"strings"
+	"sync"
+	"time"
+
+	"www.bamsoftware.com/git/dnstt.git/dns"
+)
+
+const (
+	resolverFeedbackTimeout = 3 * time.Second
+	resolverSweepInterval   = 100 * time.Millisecond
+	resolverCooldown        = 5 * time.Second
+	resolverProbeInterval   = 2 * time.Second
+	resolverMaxPending      = 4096
+	resolverInitialLatency  = 500 * time.Millisecond
+)
+
+type resolverQueryKey struct {
+	id   uint16
+	name string
+}
+
+type resolverPendingKey struct {
+	path int
+	resolverQueryKey
+}
+
+func messageQueryKey(msg *dns.Message) (resolverQueryKey, bool) {
+	if len(msg.Question) != 1 {
+		return resolverQueryKey{}, false
+	}
+	q := msg.Question[0]
+	if q.Type != dns.RRTypeTXT || q.Class != dns.ClassIN {
+		return resolverQueryKey{}, false
+	}
+	return resolverQueryKey{msg.ID, strings.ToLower(q.Name.String())}, true
+}
+
+func resolverDNSKey(p []byte, response bool) (resolverQueryKey, bool) {
+	msg, err := dns.MessageFromWireFormat(p)
+	if err != nil || (msg.Flags&0x8000 != 0) != response {
+		return resolverQueryKey{}, false
+	}
+	return messageQueryKey(&msg)
+}
+
+// A DNS error or malformed answer is not evidence that a resolver can
+// carry this tunnel. Empty, correctly encoded TXT answers are successes.
+func resolverDNSReply(p []byte) (key resolverQueryKey, valid, usable bool) {
+	msg, err := dns.MessageFromWireFormat(p)
+	if err != nil || msg.Flags&0x8000 == 0 {
+		return
+	}
+	key, valid = messageQueryKey(&msg)
+	if !valid || msg.Rcode() != dns.RcodeNoError || msg.Flags&0x0200 != 0 || len(msg.Answer) != 1 {
+		return
+	}
+	a := msg.Answer[0]
+	if a.Type != dns.RRTypeTXT || a.Class != dns.ClassIN || strings.ToLower(a.Name.String()) != key.name {
+		return
+	}
+	_, err = dns.DecodeRDataTXT(a.Data)
+	usable = err == nil
+	return
+}
+
+type resolverPath struct {
+	latency       time.Duration
+	success       float64
+	inflight      int
+	failures      int
+	lastAttempt   time.Time
+	cooldownUntil time.Time
+}
+
+// resolverScheduler is feedback for path selection, not KCP retransmission
+// or a DNS congestion window. A timeout only affects future scheduling.
+// It never drops a DNS payload or changes the wire format.
+type resolverScheduler struct {
+	mu        sync.Mutex
+	paths     []resolverPath
+	pending   map[resolverPendingKey]time.Time
+	lastSweep time.Time
+	next      int
+}
+
+func newResolverScheduler(n int) *resolverScheduler {
+	s := &resolverScheduler{
+		paths:   make([]resolverPath, n),
+		pending: make(map[resolverPendingKey]time.Time),
+	}
+	for i := range s.paths {
+		s.paths[i].success = 1
+	}
+	return s
+}
+
+func (s *resolverScheduler) update(now time.Time, i int, elapsed time.Duration, usable bool) {
+	p := &s.paths[i]
+	p.inflight--
+	if usable {
+		p.success = 0.8*p.success + 0.2
+		p.failures = 0
+		p.cooldownUntil = time.Time{}
+		if p.latency == 0 {
+			p.latency = max(elapsed, time.Millisecond)
+		} else {
+			p.latency = (7*p.latency + max(elapsed, time.Millisecond)) / 8
+		}
+		return
+	}
+	p.success *= 0.8
+	p.failures++
+	if p.failures >= 3 {
+		p.cooldownUntil = now.Add(resolverCooldown)
+	}
+}
+
+func (s *resolverScheduler) expire(now time.Time) {
+	if now.Sub(s.lastSweep) < resolverSweepInterval {
+		return
+	}
+	s.lastSweep = now
+	for key, sent := range s.pending {
+		if now.Sub(sent) >= resolverFeedbackTimeout {
+			delete(s.pending, key)
+			s.update(now, key.path, now.Sub(sent), false)
+		}
+	}
+}
+
+// choose prefers the earliest predicted useful answer while maintaining
+// exploration of idle paths. No path is permanently blacklisted.
+func (s *resolverScheduler) choose(now time.Time) int {
+	n := len(s.paths)
+	best := -1
+	var bestScore float64
+	for offset := 0; offset < n; offset++ {
+		i := (s.next + offset) % n
+		p := &s.paths[i]
+		if now.Before(p.cooldownUntil) {
+			continue
+		}
+		if p.inflight == 0 && (p.lastAttempt.IsZero() || now.Sub(p.lastAttempt) >= resolverProbeInterval) {
+			return i
+		}
+		latency := p.latency
+		if latency == 0 {
+			latency = resolverInitialLatency
+		}
+		score := float64(latency) * (1 + float64(p.inflight)/8) / max(p.success, 0.2)
+		if best < 0 || score < bestScore {
+			best, bestScore = i, score
+		}
+	}
+	if best < 0 {
+		// All paths are cooling down. Continue to send via the path
+		// whose cooldown ends first, rotating ties.
+		best = s.next
+		for i := range s.paths {
+			if s.paths[i].cooldownUntil.Before(s.paths[best].cooldownUntil) {
+				best = i
+			}
+		}
+	}
+	return best
+}
+
+func (s *resolverScheduler) start(now time.Time, query resolverQueryKey, valid bool) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expire(now)
+	i := s.choose(now)
+	s.next = (i + 1) % len(s.paths)
+	s.paths[i].lastAttempt = now
+	if !valid || len(s.pending) >= resolverMaxPending {
+		return i, false
+	}
+	key := resolverPendingKey{i, query}
+	if _, ok := s.pending[key]; ok {
+		return i, false
+	}
+	s.pending[key] = now
+	s.paths[i].inflight++
+	return i, true
+}
+
+func (s *resolverScheduler) finish(now time.Time, i int, query resolverQueryKey, usable bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := resolverPendingKey{i, query}
+	if sent, ok := s.pending[key]; ok {
+		delete(s.pending, key)
+		s.update(now, i, now.Sub(sent), usable)
+	}
+}

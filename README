@@ -28,6 +28,23 @@ resolver may reduce throughput, and using multiple resolvers exposes
 plaintext DNS metadata to each of them. The server and tunnel wire
 format are unchanged.
 
+### Experimental adaptive resolver selection
+
+Set the optional bridge argument `udp-policy=adaptive` alongside the
+UDP resolver list. The default `round-robin` behavior is unchanged.
+Adaptive selection uses matched DNS transactions (resolver endpoint,
+ID and case-insensitive question name) to estimate reply latency, recent
+success rate, and outstanding work. Three consecutive unsuccessful
+transactions temporarily cool down a path; paths are periodically
+retested, and the last usable path is never permanently excluded.
+Queries are never duplicated and late or unmatched replies are still
+passed to the original DNSTT parser if they came from a configured endpoint.
+
+These estimates include any time the authoritative server holds a poll;
+they are not pure network RTT. The feedback timeout is 3 seconds, which
+may misclassify very slow but usable paths. This is experimental selection,
+not DNS-level congestion control or a guarantee of higher throughput.
+
 ## UDP polling profiles (managed PT)
 
 The optional bridge argument `poll=legacy|warm|responsive` selects an idle

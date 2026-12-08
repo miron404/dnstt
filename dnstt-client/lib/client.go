@@ -190,7 +190,18 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 						return
 					}
 				}
-				if strings.Contains(arg, ",") {
+				policy, _ := local.Req.Args.Get("udp-policy")
+				switch policy {
+				case "", "round-robin", "adaptive":
+				default:
+					log.Printf("unknown udp-policy %q", policy)
+					_ = local.Reject()
+					return
+				}
+				if policy == "adaptive" {
+					remoteAddr = turbotunnel.DummyAddr{}
+					pconn, err = newAdaptiveUDPConn(arg)
+				} else if strings.Contains(arg, ",") {
 					remoteAddr = turbotunnel.DummyAddr{}
 					pconn, err = newMultiUDPConn(arg)
 				} else {
