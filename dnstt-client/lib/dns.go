@@ -66,8 +66,10 @@ type DNSPacketConn struct {
 	workers   sync.WaitGroup
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
-	pollChan chan struct{}
-	pollMode PollMode
+	pollChan   chan struct{}
+	pollMode   PollMode
+	pollWindow *pollWindow
+	peer       net.Addr
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -93,7 +95,11 @@ func NewDNSPacketConnWithPolling(transport net.PacketConn, addr net.Addr, domain
 		domain:          domain,
 		pollChan:        make(chan struct{}, pollLimit),
 		pollMode:        mode,
+		peer:            addr,
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0),
+	}
+	if mode == PollInFlight {
+		c.pollWindow = newPollWindow()
 	}
 	c.workers.Add(2)
 	go func() {
@@ -228,6 +234,16 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		if err != nil {
 			log.Printf("MessageFromWireFormat: %v", err)
 			continue
+		}
+
+		// Transaction matching is only a scheduling hint. DNSTT/KCP still
+		// receives the original payload, even for an unmatched response.
+		if c.pollWindow != nil && addr != nil && c.peer != nil &&
+			addr.Network() == c.peer.Network() && addr.String() == c.peer.String() &&
+			resp.Flags&0x8000 != 0 {
+			if key, ok := messageQueryKey(&resp); ok {
+				c.pollWindow.finish(key)
+			}
 		}
 
 		payload := dnsResponsePayload(&resp, c.domain)
@@ -370,7 +386,18 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		return err
 	}
 
+	var key resolverQueryKey
+	tracked := false
+	if c.pollWindow != nil {
+		if k, ok := messageQueryKey(query); ok {
+			key = k
+			tracked = c.pollWindow.start(time.Now(), key)
+		}
+	}
 	_, err = transport.WriteTo(buf, addr)
+	if err != nil && tracked {
+		c.pollWindow.finish(key)
+	}
 	return err
 }
 
@@ -414,6 +441,14 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			}
 		}
 
+		if pollTimerExpired && c.pollWindow != nil {
+			if delay := c.pollWindow.deferFor(time.Now()); delay > 0 {
+				// Don't back off or create a new empty query yet: a fresh
+				// outstanding request may already carry the downstream data.
+				pollTimer.Reset(delay)
+				continue
+			}
+		}
 		if !pollTimerExpired && !pollTimer.Stop() {
 			// A legacy asynchronous timer may have a buffered tick.
 			select {

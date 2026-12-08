@@ -1,6 +1,7 @@
 package dnstt_client
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -59,5 +60,62 @@ func TestPollScheduleResponsive(t *testing.T) {
 	}
 	if _, err := ParsePollMode("invalid"); err == nil {
 		t.Fatal("invalid polling mode accepted")
+	}
+}
+
+func TestPollWindowCorrelationAndExpiry(t *testing.T) {
+	w := newPollWindow()
+	now := time.Unix(100, 0)
+	q := resolverQueryKey{7, "a.t.example.com"}
+	if !w.start(now, q) || w.start(now, q) {
+		t.Fatal("duplicate observation accepted")
+	}
+	w.finish(resolverQueryKey{7, "other.t.example.com"})
+	if got := w.deferFor(now.Add(500 * time.Millisecond)); got != pollRecheck {
+		t.Fatalf("fresh query postponement = %v", got)
+	}
+	if got := w.deferFor(now.Add(950 * time.Millisecond)); got != 50*time.Millisecond {
+		t.Fatalf("postponement exceeds freshness bound: %v", got)
+	}
+	if got := w.deferFor(now.Add(pollFreshness)); got != 0 {
+		t.Fatalf("lost query still suppresses polling: %v", got)
+	}
+	if !w.start(now.Add(pollFreshness), q) {
+		t.Fatal("expired observation was not removed")
+	}
+	w.finish(q)
+	if got := w.deferFor(now.Add(pollFreshness)); got != 0 {
+		t.Fatalf("completed query still suppresses polling: %v", got)
+	}
+}
+
+func TestPollWindowBounded(t *testing.T) {
+	w := newPollWindow()
+	now := time.Unix(100, 0)
+	for i := 0; i < pollMaxPending; i++ {
+		if !w.start(now, resolverQueryKey{uint16(i), fmt.Sprint(i)}) {
+			t.Fatalf("failed to track query %d", i)
+		}
+	}
+	if w.start(now, resolverQueryKey{65535, "overflow"}) {
+		t.Fatal("pending observations exceeded cap")
+	}
+	if !w.start(now.Add(pollFreshness), resolverQueryKey{65535, "after-expiry"}) {
+		t.Fatal("expired observations did not free capacity")
+	}
+	if len(w.pending) != 1 {
+		t.Fatalf("pending observation count = %d", len(w.pending))
+	}
+}
+
+func TestPollScheduleInFlightUsesWarmBackoff(t *testing.T) {
+	now := time.Unix(100, 0)
+	warm := newPollSchedule(PollWarm, now)
+	inflight := newPollSchedule(PollInFlight, now)
+	for i := 0; i < 20; i++ {
+		now = now.Add(warm.delay)
+		if a, b := warm.next(now, true), inflight.next(now, true); a != b {
+			t.Fatalf("inflight changed warm backoff: %v vs %v", a, b)
+		}
 	}
 }

@@ -215,7 +215,7 @@ func TestUDPTransportPollingProfiles(t *testing.T) {
 	}
 	tc := udpTestChannel{name: "delayed-response", delay: 25 * time.Millisecond, jitter: 10 * time.Millisecond}
 	for _, pause := range []time.Duration{4 * time.Second, 12 * time.Second} {
-		for _, mode := range []client.PollMode{client.PollLegacy, client.PollWarm, client.PollResponsive} {
+		for _, mode := range []client.PollMode{client.PollLegacy, client.PollWarm, client.PollResponsive, client.PollInFlight} {
 			t.Run(fmt.Sprintf("%s/%s", pause, mode), func(t *testing.T) {
 				runUDPTransportWithPolling(t, tc, kcpTestProfile{name: "production"}, 8*1024, mode, pause)
 			})

@@ -47,7 +47,7 @@ not DNS-level congestion control or a guarantee of higher throughput.
 
 ## UDP polling profiles (managed PT)
 
-The optional bridge argument `poll=legacy|warm|responsive` selects an idle
+The optional bridge argument `poll=legacy|warm|responsive|inflight` selects an idle
 poll schedule. It does not change the DNSTT protocol, KCP configuration,
 or data-triggered polling. With no option the original behavior is used.
 
@@ -55,6 +55,13 @@ or data-triggered polling. With no option the original behavior is used.
 * `warm`: cap timer-driven polls at 1 second for 10 seconds after actual
   data or a data-triggered poll, then return to the original backoff.
 * `responsive`: always cap timer-driven polls at 1 second.
+* `inflight`: use warm backoff, but defer timer-driven polls briefly when
+  a matched DNS transaction less than one second old is still outstanding.
+  This is a bounded scheduling hint; it never suppresses a KCP packet or
+  a data-triggered poll.
+
+KCP and smux keepalive packets can also count as activity; warm is not
+an application-level idle detector.
 
 These are experimental alternatives for interactive workloads, not
 throughput promises. Lower idle gaps consume more queries and may worsen

@@ -2,6 +2,7 @@ package dnstt_client
 
 import (
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -13,6 +14,7 @@ const (
 	PollLegacy     PollMode = "legacy"
 	PollWarm       PollMode = "warm"
 	PollResponsive PollMode = "responsive"
+	PollInFlight   PollMode = "inflight"
 
 	warmPollDelay = time.Second
 	warmPeriod    = 10 * time.Second
@@ -20,10 +22,10 @@ const (
 
 func ParsePollMode(value string) (PollMode, error) {
 	switch mode := PollMode(value); mode {
-	case PollLegacy, PollWarm, PollResponsive:
+	case PollLegacy, PollWarm, PollResponsive, PollInFlight:
 		return mode, nil
 	default:
-		return PollLegacy, fmt.Errorf("unknown polling profile %q (use legacy, warm or responsive)", value)
+		return PollLegacy, fmt.Errorf("unknown polling profile %q (use legacy, warm, responsive or inflight)", value)
 	}
 }
 
@@ -46,9 +48,72 @@ func (s *pollSchedule) next(now time.Time, timerExpired bool) time.Duration {
 		return s.delay
 	}
 	limit := maxPollDelay
-	if s.mode == PollResponsive || (s.mode == PollWarm && now.Sub(s.lastActivity) < warmPeriod) {
+	if s.mode == PollResponsive || ((s.mode == PollWarm || s.mode == PollInFlight) && now.Sub(s.lastActivity) < warmPeriod) {
 		limit = warmPollDelay
 	}
 	s.delay = min(time.Duration(float64(s.delay)*pollDelayMultiplier), limit)
 	return s.delay
+}
+
+const (
+	// A conventional DNSTT server can hold an otherwise empty response for
+	// one second. This is a conservative freshness bound, not a measured RTT.
+	pollFreshness  = time.Second
+	pollRecheck    = 250 * time.Millisecond
+	pollMaxPending = 1024
+)
+
+// pollWindow observes unanswered DNS transactions. It is not a congestion
+// window and does not limit organic KCP or response-triggered sends.
+type pollWindow struct {
+	mu      sync.Mutex
+	pending map[resolverQueryKey]time.Time
+}
+
+func newPollWindow() *pollWindow {
+	return &pollWindow{pending: make(map[resolverQueryKey]time.Time)}
+}
+
+func (w *pollWindow) prune(now time.Time) {
+	for key, sent := range w.pending {
+		if now.Sub(sent) >= pollFreshness {
+			delete(w.pending, key)
+		}
+	}
+}
+
+func (w *pollWindow) start(now time.Time, key resolverQueryKey) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.pending) >= pollMaxPending {
+		w.prune(now)
+		if len(w.pending) >= pollMaxPending {
+			return false
+		}
+	}
+	if _, ok := w.pending[key]; ok {
+		return false
+	}
+	w.pending[key] = now
+	return true
+}
+
+func (w *pollWindow) finish(key resolverQueryKey) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.pending, key)
+}
+
+// deferFor returns a short bounded postponement when there is a fresh
+// outstanding query. A lost query stops suppressing timer-driven polls after
+// at most pollFreshness. A completed query stops suppressing them immediately.
+func (w *pollWindow) deferFor(now time.Time) time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.prune(now)
+	var remaining time.Duration
+	for _, sent := range w.pending {
+		remaining = max(remaining, pollFreshness-now.Sub(sent))
+	}
+	return min(remaining, pollRecheck)
 }

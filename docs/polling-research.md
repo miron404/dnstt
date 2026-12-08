@@ -41,9 +41,10 @@ Do not infer production Tor performance from synthetic UDP tests.
 
 ## Next experimental questions
 
-- Track outstanding query opportunities to avoid needless timer-driven
-  requests while another query is likely to return; expire observations
-  independently of KCP's retransmissions.
+- Evaluate the new `inflight` profile, which uses bounded DNS transaction
+  observations to defer redundant timer-driven polls, independently of
+  KCP retransmissions. It uses a one-second freshness assumption rather
+  than a measured per-resolver RTT.
 - Distinguish downstream demand from KCP ACK-only activity. Do not equate an
   empty DNS answer with an ACK or lost transport data.
 - Emulate resolver QPS caps, burst loss, duplicate replies, asymmetric delay
