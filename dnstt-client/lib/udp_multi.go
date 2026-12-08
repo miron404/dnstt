@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,9 @@ type multiUDPConn struct {
 	allowed   map[netip.AddrPort]int
 	next      atomic.Uint64
 	adaptive  *resolverScheduler
+	closed    chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func normalizeResolver(addr netip.AddrPort) netip.AddrPort {
@@ -74,6 +78,7 @@ func newMultiUDPConn(spec string) (*multiUDPConn, error) {
 		UDPConn:   conn,
 		resolvers: resolvers,
 		allowed:   make(map[netip.AddrPort]int, len(resolvers)),
+		closed:    make(chan struct{}),
 	}
 	for i, addr := range resolvers {
 		c.allowed[addr] = i
@@ -88,6 +93,28 @@ func newAdaptiveUDPConn(spec string) (*multiUDPConn, error) {
 	}
 	c.adaptive = newResolverScheduler(len(c.resolvers))
 	return c, nil
+}
+
+func newPacedUDPConn(spec, rateSpec string) (*multiUDPConn, error) {
+	c, err := newAdaptiveUDPConn(spec)
+	if err != nil {
+		return nil, err
+	}
+	rates, err := parseResolverRates(rateSpec, len(c.resolvers))
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	c.adaptive.configurePacing(rates, time.Now())
+	return c, nil
+}
+
+func (c *multiUDPConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		c.closeErr = c.UDPConn.Close()
+	})
+	return c.closeErr
 }
 
 func (c *multiUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) {
@@ -110,12 +137,29 @@ func (c *multiUDPConn) writeDNSQuery(p []byte, query *dns.Message, poll bool) (i
 }
 
 func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll bool) (int, error) {
-	i, tracked := c.adaptive.start(time.Now(), key, valid, poll)
-	n, err := c.WriteToUDPAddrPort(p, c.resolvers[i])
-	if err != nil && tracked {
-		c.adaptive.finish(time.Now(), i, key, false)
+	for {
+		select {
+		case <-c.closed:
+			return 0, net.ErrClosed
+		default:
+		}
+		i, tracked, wait := c.adaptive.tryStart(time.Now(), key, valid, poll)
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-c.closed:
+				timer.Stop()
+				return 0, net.ErrClosed
+			case <-timer.C:
+			}
+			continue
+		}
+		n, err := c.WriteToUDPAddrPort(p, c.resolvers[i])
+		if err != nil && tracked {
+			c.adaptive.finish(time.Now(), i, key, false)
+		}
+		return n, err
 	}
-	return n, err
 }
 
 func (c *multiUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {

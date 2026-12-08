@@ -70,6 +70,22 @@ throughput promises. Lower idle gaps consume more queries and may worsen
 performance on rate-limited resolvers; select deliberately. Only UDP is
 affected by this bridge argument.
 
+## Experimental manual UDP pacing
+
+With `udp-policy=adaptive`, optionally set `udp-qps=100` to apply
+a 100-query-per-second token bucket to each configured resolver, or
+`udp-qps=25,160` for different limits in the order of the deduplicated
+UDP resolver list. Rates are integers from 1 to 10000. No rate limit is
+applied without this option. Each path allows a small burst of at most
+eight queries; selection considers paths with available tokens. If no
+eligible path has budget, the DNS sender waits, without reserving a
+pending transaction. Closing the socket interrupts that wait.
+
+This is an experimental manually configured ceiling, not automatic
+congestion control. Too small a budget can increase latency, fill the
+KCP send queue and trigger retransmissions before a packet reaches the
+wire. The appropriate rate is resolver- and network-dependent.
+
 ## Optional UDP session diagnostics
 
 Add `udp-stats=1` to a bridge's PT arguments to log a session summary

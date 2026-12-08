@@ -262,13 +262,15 @@ def run_resolver_experiments(socks_address, pubkey, server_address):
     failed = []
     for trial in range(2):
         for scenario, a, b in scenarios:
-            policies = ["round-robin", "adaptive"] if trial == 0 else ["adaptive", "round-robin"]
+            policies = ["round-robin", "adaptive", "paced"] if trial == 0 else ["paced", "adaptive", "round-robin"]
             for policy in policies:
                 label = f"{scenario}/{policy}/trial-{trial+1}"
+                options = f"udp-policy={policy};poll=warm;udp-stats=1"
+                if policy == "paced":
+                    options = f"udp-policy=adaptive;poll=warm;udp-stats=1;udp-qps={a['rate']},{b['rate']}"
                 try:
                     run_case(socks_address, pubkey, server_address, label,
-                             f"udp-policy={policy};poll=warm;udp-stats=1", False,
-                             a, b, size=8*1024)
+                             options, False, a, b, size=8*1024)
                 except (OSError, EOFError, AssertionError, RuntimeError) as err:
                     print(f"{label}: FAILED {type(err).__name__}: {err}", flush=True)
                     failed.append(label)

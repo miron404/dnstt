@@ -95,6 +95,7 @@ type resolverScheduler struct {
 	pending   map[resolverPendingKey]resolverObservation
 	lastSweep time.Time
 	next      int
+	pacing    []resolverBucket
 }
 
 func newResolverScheduler(n int) *resolverScheduler {
@@ -159,6 +160,10 @@ func (s *resolverScheduler) expire(now time.Time) {
 // choose prefers the earliest predicted useful answer while maintaining
 // exploration of idle paths. No path is permanently blacklisted.
 func (s *resolverScheduler) choose(now time.Time, poll bool) int {
+	return s.chooseAvailable(now, poll, nil)
+}
+
+func (s *resolverScheduler) chooseAvailable(now time.Time, poll bool, available func(int) bool) int {
 	n := len(s.paths)
 	// Once a working path exists, keep at most one outstanding probe on
 	// an unverified or recovering path. If nothing is verified, allow all
@@ -173,13 +178,18 @@ func (s *resolverScheduler) choose(now time.Time, poll bool) int {
 	}
 	best := -1
 	var bestScore float64
+	hasUsable := false
 	for offset := 0; offset < n; offset++ {
 		i := (s.next + offset) % n
 		p := &s.paths[i]
 		if now.Before(p.cooldownUntil) {
 			continue
 		}
+		hasUsable = true
 		if verified && (p.lastSuccess.IsZero() || p.failures >= 3) && p.inflight > 0 {
+			continue
+		}
+		if available != nil && !available(i) {
 			continue
 		}
 		if p.inflight == 0 && (p.lastAttempt.IsZero() || now.Sub(p.lastAttempt) >= resolverProbeInterval) {
@@ -197,12 +207,15 @@ func (s *resolverScheduler) choose(now time.Time, poll bool) int {
 			best, bestScore = i, score
 		}
 	}
-	if best < 0 {
-		// All paths are cooling down. Continue to send via the path
-		// whose cooldown ends first, rotating ties.
-		best = s.next
-		for i := range s.paths {
-			if s.paths[i].cooldownUntil.Before(s.paths[best].cooldownUntil) {
+	if best < 0 && !hasUsable {
+		// All paths are cooling down. Continue to send via an available
+		// path whose cooldown ends first, rotating ties.
+		for offset := 0; offset < n; offset++ {
+			i := (s.next + offset) % n
+			if available != nil && !available(i) {
+				continue
+			}
+			if best < 0 || s.paths[i].cooldownUntil.Before(s.paths[best].cooldownUntil) {
 				best = i
 			}
 		}
@@ -214,7 +227,11 @@ func (s *resolverScheduler) start(now time.Time, query resolverQueryKey, valid, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expire(now)
-	i := s.choose(now, poll)
+	return s.recordStart(now, s.choose(now, poll), query, valid, poll)
+}
+
+// recordStart is called under the scheduler lock after a path is selected.
+func (s *resolverScheduler) recordStart(now time.Time, i int, query resolverQueryKey, valid, poll bool) (int, bool) {
 	s.next = (i + 1) % len(s.paths)
 	s.paths[i].lastAttempt = now
 	s.paths[i].attempts++

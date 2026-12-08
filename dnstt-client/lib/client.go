@@ -210,7 +210,15 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 					_ = local.Reject()
 					return
 				}
-				if policy == "adaptive" {
+				if rate, ok := local.Req.Args.Get("udp-qps"); ok {
+					if policy != "adaptive" {
+						log.Print("udp-qps requires udp-policy=adaptive")
+						_ = local.Reject()
+						return
+					}
+					remoteAddr = turbotunnel.DummyAddr{}
+					pconn, err = newPacedUDPConn(arg, rate)
+				} else if policy == "adaptive" {
 					remoteAddr = turbotunnel.DummyAddr{}
 					pconn, err = newAdaptiveUDPConn(arg)
 				} else if strings.Contains(arg, ",") {
