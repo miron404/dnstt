@@ -602,17 +602,14 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch <-
 			// into the response as will fit. Any packet that would
 			// overflow the capacity of the DNS response, we stash
 			// to be bundled into a future response.
-			timer := time.NewTimer(maxResponseDelay)
-			timerExpired := false
 			for {
 				var p []byte
 				unstash := ttConn.Unstash(rec.ClientID)
 				outgoing := ttConn.OutgoingQueue(rec.ClientID)
-				// Prioritize taking a packet first from the
-				// stash, then from the outgoing queue, then
-				// finally check for the expiration of the timer
-				// or for a receive on ch (indicating a new
-				// query that we must respond to).
+				// Prioritize the stash and then packets already queued.
+				// Only the first packet may wait for data. Later packets
+				// must be immediately available; no zero-duration timer
+				// is needed to enforce that rule.
 				select {
 				case p = <-unstash:
 				default:
@@ -620,24 +617,18 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch <-
 					case p = <-unstash:
 					case p = <-outgoing:
 					default:
-						select {
-						case p = <-unstash:
-						case p = <-outgoing:
-						case <-timer.C:
-							timerExpired = true
-						case nextRec = <-ch:
+						if payload.Len() == 0 {
+							timer := time.NewTimer(maxResponseDelay)
+							select {
+							case p = <-unstash:
+							case p = <-outgoing:
+							case <-timer.C:
+							case nextRec = <-ch:
+							}
+							timer.Stop()
 						}
 					}
 				}
-				// We wait for the first packet in a bundle
-				// only. The second and later packets must be
-				// immediately available or they will be omitted
-				// from this bundle.
-				if !timerExpired && !timer.Stop() {
-					<-timer.C
-				}
-				timer.Reset(0)
-				timerExpired = false
 
 				if len(p) == 0 {
 					// timer expired or receive on ch, we
@@ -662,9 +653,6 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch <-
 				}
 				_ = binary.Write(&payload, binary.BigEndian, uint16(len(p)))
 				payload.Write(p)
-			}
-			if !timerExpired && !timer.Stop() {
-				<-timer.C
 			}
 
 			rec.Resp.Answer[0].Data = dns.EncodeRDataTXT(payload.Bytes())
