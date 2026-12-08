@@ -150,17 +150,6 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			var pconn net.PacketConn
 			var err error
 
-			// Threads might be blocked waiting for network I/O.
-			// We close the underlying connection, therefore, so the blocks can
-			// resolve and the groutine can come to an end and unwind.
-			go func() {
-				<-shutdown
-
-				if pconn != nil {
-					_ = pconn.Close()
-				}
-			}()
-
 			if arg, ok := local.Req.Args.Get("doh"); ok {
 				remoteAddr = turbotunnel.DummyAddr{}
 				var rt http.RoundTripper
@@ -197,6 +186,11 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				}
 			}
 
+			// Release the transport on all early returns (including invalid
+			// bridge arguments). Once wrapped, DNSPacketConn owns it.
+			if pconn != nil {
+				defer func() { _ = pconn.Close() }()
+			}
 			if err != nil {
 				log.Printf("DNS server error: %v\n", err)
 				_ = local.Reject()
@@ -247,10 +241,20 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			}
 			log.Printf("effective MTU %d", mtu)
 
-			pconn = NewDNSPacketConn(pconn, remoteAddr, domain)
+			dnsConn := NewDNSPacketConn(pconn, remoteAddr, domain)
+			pconn = dnsConn
 
-			defer func() {
-				_ = pconn.Close()
+			// Capture immutable connections. Stop the watcher when this
+			// SOCKS handler exits, rather than leaking it until PT shutdown.
+			handlerDone := make(chan struct{})
+			defer close(handlerDone)
+			go func() {
+				select {
+				case <-shutdown:
+					_ = local.Close()
+					_ = dnsConn.Close()
+				case <-handlerDone:
+				}
 			}()
 
 			// Open a KCP conn on the PacketConn.

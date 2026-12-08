@@ -149,6 +149,9 @@ func (c *QueuePacketConn) Close() error {
 	return c.closeWithError(nil)
 }
 
+// Done is closed when the packet connection is closed.
+func (c *QueuePacketConn) Done() <-chan struct{} { return c.closed }
+
 // LocalAddr returns the localAddr value that was passed to NewQueuePacketConn.
 func (c *QueuePacketConn) LocalAddr() net.Addr { return c.localAddr }
 

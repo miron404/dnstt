@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"www.bamsoftware.com/git/dnstt.git/dns"
@@ -57,8 +58,12 @@ var base32Encoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 // be correlated. When sending a query, we generate a random ID, and when
 // receiving a response, we ignore the ID.
 type DNSPacketConn struct {
-	clientID turbotunnel.ClientID
-	domain   dns.Name
+	clientID  turbotunnel.ClientID
+	domain    dns.Name
+	transport net.PacketConn
+	closeOnce sync.Once
+	closeErr  error
+	workers   sync.WaitGroup
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
 	pollChan chan struct{}
@@ -77,23 +82,43 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name) 
 	clientID := turbotunnel.NewClientID()
 	c := &DNSPacketConn{
 		clientID:        clientID,
+		transport:       transport,
 		domain:          domain,
 		pollChan:        make(chan struct{}, pollLimit),
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0),
 	}
+	c.workers.Add(2)
 	go func() {
+		defer c.workers.Done()
+		defer c.Close()
 		err := c.recvLoop(transport)
 		if err != nil {
-			log.Printf("recvLoop: %v", err)
+			select {
+			case <-c.Done():
+			default:
+				log.Printf("recvLoop: %v", err)
+			}
 		}
 	}()
 	go func() {
+		defer c.workers.Done()
+		defer c.Close()
 		err := c.sendLoop(transport, addr)
 		if err != nil {
 			log.Printf("sendLoop: %v", err)
 		}
 	}()
 	return c
+}
+
+// Close stops polling, unblocks packet readers, and closes the owned transport.
+// Either worker can call Close, so it must not wait for workers here.
+func (c *DNSPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		_ = c.QueuePacketConn.Close()
+		c.closeErr = c.transport.Close()
+	})
+	return c.closeErr
 }
 
 // dnsResponsePayload extracts the downstream payload of a DNS response, encoded
@@ -347,9 +372,15 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error {
 	pollDelay := initPollDelay
 	pollTimer := time.NewTimer(pollDelay)
+	defer pollTimer.Stop()
+	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
 	for {
+		select {
+		case <-c.Done():
+			return nil
+		default:
+		}
 		var p []byte
-		outgoing := c.QueuePacketConn.OutgoingQueue(addr)
 		pollTimerExpired := false
 		// Prioritize sending an actual data packet from outgoing. Only
 		// consider a poll when outgoing is empty.
@@ -357,6 +388,8 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		case p = <-outgoing:
 		default:
 			select {
+			case <-c.Done():
+				return nil
 			case p = <-outgoing:
 			case <-c.pollChan:
 			case <-pollTimer.C:
@@ -385,7 +418,13 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			// in response to a received packet. Reset the poll
 			// delay to initial.
 			if !pollTimer.Stop() {
-				<-pollTimer.C
+				// Go 1.23+ timers are synchronous by default. A blocking
+				// drain after Stop can deadlock; legacy timers may have
+				// a buffered tick, so drain only when one is available.
+				select {
+				case <-pollTimer.C:
+				default:
+				}
 			}
 			pollDelay = initPollDelay
 		}
@@ -394,9 +433,19 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
 		// trying to send more than one packet per query.
+		select {
+		case <-c.Done():
+			return nil
+		default:
+		}
 		err := c.send(transport, p, addr)
 		if err != nil {
-			log.Printf("send: %v", err)
+			select {
+			case <-c.Done():
+				return nil
+			default:
+				log.Printf("send: %v", err)
+			}
 			continue
 		}
 	}
