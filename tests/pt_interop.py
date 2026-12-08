@@ -321,13 +321,13 @@ def run_auto_pacing_experiments(socks_address, pubkey, server_address, scenario)
     a, b = scenarios[scenario]
     failures = []
     for trial in range(2):
-        policies = ["adaptive", "fixed32", "auto", "auto-delivery"] if trial == 0 else ["auto-delivery", "auto", "fixed32", "adaptive"]
+        policies = ["adaptive", "fixed32", "auto", "auto-delivery", "auto-model"] if trial == 0 else ["auto-model", "auto-delivery", "auto", "fixed32", "adaptive"]
         for policy in policies:
             label = f"{scenario}/{policy}/trial-{trial+1}"
             options = "udp-policy=adaptive;poll=warm;udp-stats=1"
             if policy == "fixed32":
                 options += ";udp-qps=32"
-            elif policy in ("auto", "auto-delivery"):
+            elif policy in ("auto", "auto-delivery", "auto-model"):
                 options += f";udp-qps={policy}"
             try:
                 run_case(socks_address, pubkey, server_address, label, options,
@@ -440,6 +440,7 @@ def main():
                             run_case(socks_address, pubkey, server_address, "round-robin-warm", "poll=warm", False)
                             run_case(socks_address, pubkey, server_address, "adaptive-dead-path", "udp-policy=adaptive;poll=inflight;udp-stats=1", True)
                             run_case(socks_address, pubkey, server_address, "auto-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto;udp-stats=1", False, size=4*1024)
+                            run_case(socks_address, pubkey, server_address, "model-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto-model;udp-stats=1", False, size=4*1024)
                     stats = (root / "client-state" / "stderr.log").read_text()
                     # Only print the new aggregate diagnostic lines, not the
                     # PT's other logs (which may contain bridge arguments).
