@@ -5,6 +5,9 @@ on:
     paths:
       - 'dnstt-client/lib/resolver_auto_rate.go'
       - 'dnstt-client/lib/resolver_pacing.go'
+      - 'dnstt-client/lib/resolver_scheduler.go'
+      - 'dnstt-client/lib/udp_multi.go'
+      - 'dnstt-client/lib/dns.go'
       - 'tests/pt_interop.py'
       - '.github/workflows/auto-pacing.yml'
 

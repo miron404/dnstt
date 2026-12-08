@@ -107,6 +107,14 @@ The algorithm does not increase its rate on sparse traffic. The original
 unpaced behavior and manually configured rates remain unchanged. The
 session diagnostics show the final rate and adjustment counts per path.
 
+The separate research profile `udp-qps=auto-delivery` uses the same
+initial rate and bounds, but cuts more strongly on large losses when
+the sampled rate is saturated, cautiously explores at 5–10% loss, and
+can classify pacing feedback earlier (1.5–3 seconds based on reply
+latency). Early feedback never removes the original DNS transaction or
+drops a late reply. This profile is experimental; it may underestimate
+capacity on high-delay paths. It is not the default.
+
 ## Optional UDP session diagnostics
 
 Add `udp-stats=1` to a bridge's PT arguments to log a session summary

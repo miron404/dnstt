@@ -19,6 +19,7 @@ const (
 // fast successes as a complete sample while losses are still pending.
 // It does not interpret DNS feedback as authenticated KCP ACKs.
 type autoRateController struct {
+	delivery bool
 	epoch uint64
 	started time.Time
 	sent, completed, lost int
@@ -54,11 +55,22 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 	rate := b.rate
 	if a.sent >= autoMinSamples {
 		loss := float64(a.lost) / float64(a.sent)
+		saturated := float64(a.sent) >= 0.75*rate
 		switch {
 		case loss >= 0.15:
-			rate = max(autoMinQPS, math.Floor(rate*0.7))
-		case loss <= 0.05 && float64(a.sent) >= 0.75*rate:
+			target := math.Floor(rate*0.7)
+			// A large drop in delivered queries may require more than
+			// one multiplicative cut. Bound by observed delivery plus a
+			// small margin, but only on a heavily loaded cohort.
+			if a.delivery && saturated && loss >= 0.25 {
+				target = min(target, math.Ceil(float64(a.sent-a.lost)*1.1))
+			}
+			rate = max(autoMinQPS, target)
+		case loss <= 0.05 && saturated:
 			rate = min(autoMaxQPS, max(rate+4, math.Ceil(rate*1.25)))
+		case a.delivery && loss <= 0.10 && saturated:
+			// Modest independent loss need not prevent all exploration.
+			rate = min(autoMaxQPS, max(rate+2, math.Ceil(rate*1.10)))
 		}
 	}
 	if rate > b.rate {
@@ -75,12 +87,32 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 	a.sent, a.completed, a.lost = 0, 0, 0
 }
 
-func (s *resolverScheduler) configureAutoPacing(now time.Time) {
+func (s *resolverScheduler) configureAutoPacing(now time.Time, delivery bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pacing = make([]resolverBucket, len(s.paths))
 	s.autoRate = make([]autoRateController, len(s.paths))
 	for i := range s.pacing {
 		s.pacing[i] = newResolverBucket(autoInitialQPS, now)
+		s.autoRate[i].delivery = delivery
 	}
+}
+
+// autoFeedbackDeadline is used only by the experimental delivery variant.
+// Allow for the legacy bridge's one-second hold, plus a margin based on
+// measured reply latency. The original resolver feedback timeout and KCP
+// delivery behavior remain unchanged.
+func autoFeedbackDeadline(now time.Time, p *resolverPath, poll bool) time.Time {
+	latency := p.latency
+	if poll && p.pollLatency != 0 {
+		latency = p.pollLatency
+	}
+	if latency == 0 {
+		latency = p.pollLatency
+	}
+	if latency == 0 {
+		return now.Add(resolverFeedbackTimeout)
+	}
+	wait := min(resolverFeedbackTimeout, max(1500*time.Millisecond, time.Second+4*latency))
+	return now.Add(wait)
 }

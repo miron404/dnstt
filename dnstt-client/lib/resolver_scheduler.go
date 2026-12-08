@@ -70,6 +70,7 @@ type resolverObservation struct {
 	sent time.Time
 	poll bool
 	rateEpoch uint64
+	rateDeadline time.Time
 }
 
 type resolverPath struct {
@@ -118,7 +119,7 @@ func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, 
 	p := &s.paths[i]
 	p.inflight--
 	if len(s.autoRate) != 0 {
-		s.autoRate[i].observe(q.rateEpoch, usable)
+		s.autoRate[i].observe(q.rateEpoch, usable && (q.rateDeadline.IsZero() || now.Before(q.rateDeadline)))
 	}
 	if usable {
 		p.matchedOK++
@@ -161,6 +162,12 @@ func (s *resolverScheduler) expire(now time.Time) {
 			delete(s.pending, key)
 			s.paths[key.path].timeouts++
 			s.update(now, key.path, q, false)
+		} else if q.rateEpoch != 0 && !q.rateDeadline.IsZero() && !now.Before(q.rateDeadline) {
+			// This is an early pacing observation only. Retain the DNS
+			// transaction for ordinary feedback and late reply handling.
+			s.autoRate[key.path].observe(q.rateEpoch, false)
+			q.rateEpoch = 0
+			s.pending[key] = q
 		}
 	}
 }
@@ -250,11 +257,14 @@ func (s *resolverScheduler) recordStart(now time.Time, i int, query resolverQuer
 	if _, ok := s.pending[key]; ok {
 		return i, false
 	}
-	var epoch uint64
+	q := resolverObservation{sent: now, poll: poll}
 	if len(s.autoRate) != 0 {
-		epoch = s.autoRate[i].record(now)
+		q.rateEpoch = s.autoRate[i].record(now)
+		if q.rateEpoch != 0 && s.autoRate[i].delivery {
+			q.rateDeadline = autoFeedbackDeadline(now, &s.paths[i], poll)
+		}
 	}
-	s.pending[key] = resolverObservation{sent: now, poll: poll, rateEpoch: epoch}
+	s.pending[key] = q
 	s.paths[i].inflight++
 	return i, true
 }
