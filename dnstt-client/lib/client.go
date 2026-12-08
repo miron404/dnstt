@@ -151,6 +151,7 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			var pconn net.PacketConn
 			var err error
 			pollMode := PollLegacy
+			udpStats := false
 
 			if arg, ok := local.Req.Args.Get("doh"); ok {
 				remoteAddr = turbotunnel.DummyAddr{}
@@ -186,6 +187,17 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 					pollMode, err = ParsePollMode(value)
 					if err != nil {
 						log.Printf("poll option: %v", err)
+						_ = local.Reject()
+						return
+					}
+				}
+				if value, ok := local.Req.Args.Get("udp-stats"); ok {
+					switch value {
+					case "0":
+					case "1":
+						udpStats = true
+					default:
+						log.Print("udp-stats must be 0 or 1")
 						_ = local.Reject()
 						return
 					}
@@ -267,8 +279,11 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			}
 			log.Printf("effective MTU %d", mtu)
 
-			dnsConn := NewDNSPacketConnWithPolling(pconn, remoteAddr, domain, pollMode)
+			dnsConn := newDNSPacketConn(pconn, remoteAddr, domain, pollMode, udpStats)
 			pconn = dnsConn
+			if udpStats {
+				defer dnsConn.logUDPStats()
+			}
 
 			// Capture immutable connections. Stop the watcher when this
 			// SOCKS handler exits, rather than leaking it until PT shutdown.

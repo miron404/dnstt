@@ -70,6 +70,7 @@ type DNSPacketConn struct {
 	pollMode   PollMode
 	pollWindow *pollWindow
 	peer       net.Addr
+	stats      *udpSessionStats
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -87,6 +88,10 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name) 
 // NewDNSPacketConnWithPolling selects a client-side polling schedule without
 // changing the DNS wire format or requiring an updated server.
 func NewDNSPacketConnWithPolling(transport net.PacketConn, addr net.Addr, domain dns.Name, mode PollMode) *DNSPacketConn {
+	return newDNSPacketConn(transport, addr, domain, mode, false)
+}
+
+func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, mode PollMode, stats bool) *DNSPacketConn {
 	// Generate a new random ClientID.
 	clientID := turbotunnel.NewClientID()
 	c := &DNSPacketConn{
@@ -97,6 +102,9 @@ func NewDNSPacketConnWithPolling(transport net.PacketConn, addr net.Addr, domain
 		pollMode:        mode,
 		peer:            addr,
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0),
+	}
+	if stats {
+		c.stats = &udpSessionStats{started: time.Now()}
 	}
 	if mode == PollInFlight {
 		c.pollWindow = newPollWindow()
@@ -229,9 +237,17 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			return err
 		}
 
+		if c.stats != nil {
+			c.stats.replies.Add(1)
+			c.stats.replyWireBytes.Add(uint64(n))
+		}
+
 		// Got a response. Try to parse it as a DNS message.
 		resp, err := dns.MessageFromWireFormat(buf[:n])
 		if err != nil {
+			if c.stats != nil {
+				c.stats.parseErrors.Add(1)
+			}
 			log.Printf("MessageFromWireFormat: %v", err)
 			continue
 		}
@@ -257,6 +273,9 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 				break
 			}
 			anyPacket = true
+			if c.stats != nil {
+				c.stats.kcpReceivedBytes.Add(uint64(len(p)))
+			}
 			c.QueuePacketConn.QueueIncoming(p, addr)
 		}
 
@@ -264,6 +283,9 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// to poll immediately. ACKs on received data will effectively
 		// serve as another stream of polls whose rate is proportional
 		// to the rate of incoming packets.
+		if c.stats != nil && !anyPacket {
+			c.stats.noPacketReplies.Add(1)
+		}
 		if anyPacket {
 			select {
 			case c.pollChan <- struct{}{}:
@@ -394,10 +416,14 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 			tracked = c.pollWindow.start(time.Now(), key)
 		}
 	}
+	var written int
 	if multi, ok := transport.(*multiUDPConn); ok {
-		_, err = multi.writeDNSQuery(buf, query, len(p) == 0)
+		written, err = multi.writeDNSQuery(buf, query, len(p) == 0)
 	} else {
-		_, err = transport.WriteTo(buf, addr)
+		written, err = transport.WriteTo(buf, addr)
+	}
+	if c.stats != nil {
+		c.stats.recordSend(len(p), written, err)
 	}
 	if err != nil && tracked {
 		c.pollWindow.finish(key)
@@ -449,6 +475,9 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			if delay := c.pollWindow.deferFor(time.Now()); delay > 0 {
 				// Don't back off or create a new empty query yet: a fresh
 				// outstanding request may already carry the downstream data.
+				if c.stats != nil {
+					c.stats.deferredPolls.Add(1)
+				}
 				pollTimer.Reset(delay)
 				continue
 			}

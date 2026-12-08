@@ -80,6 +80,10 @@ type resolverPath struct {
 	lastAttempt   time.Time
 	lastSuccess   time.Time
 	cooldownUntil time.Time
+	attempts      uint64
+	matchedOK     uint64
+	matchedError  uint64
+	timeouts      uint64
 }
 
 // resolverScheduler is feedback for path selection, not KCP retransmission
@@ -108,6 +112,7 @@ func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, 
 	p := &s.paths[i]
 	p.inflight--
 	if usable {
+		p.matchedOK++
 		elapsed := now.Sub(q.sent)
 		p.lastSuccess = now
 		p.success = 0.8*p.success + 0.2
@@ -145,6 +150,7 @@ func (s *resolverScheduler) expire(now time.Time) {
 	for key, q := range s.pending {
 		if now.Sub(q.sent) >= resolverFeedbackTimeout {
 			delete(s.pending, key)
+			s.paths[key.path].timeouts++
 			s.update(now, key.path, q, false)
 		}
 	}
@@ -211,6 +217,7 @@ func (s *resolverScheduler) start(now time.Time, query resolverQueryKey, valid, 
 	i := s.choose(now, poll)
 	s.next = (i + 1) % len(s.paths)
 	s.paths[i].lastAttempt = now
+	s.paths[i].attempts++
 	if !valid || len(s.pending) >= resolverMaxPending {
 		return i, false
 	}
@@ -229,6 +236,16 @@ func (s *resolverScheduler) finish(now time.Time, i int, query resolverQueryKey,
 	key := resolverPendingKey{i, query}
 	if q, ok := s.pending[key]; ok {
 		delete(s.pending, key)
+		if !usable {
+			s.paths[i].matchedError++
+		}
 		s.update(now, i, q, usable)
 	}
+}
+
+func (s *resolverScheduler) snapshot(now time.Time) []resolverPath {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expire(now)
+	return append([]resolverPath(nil), s.paths...)
 }

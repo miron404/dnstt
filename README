@@ -70,6 +70,22 @@ throughput promises. Lower idle gaps consume more queries and may worsen
 performance on rate-limited resolvers; select deliberately. Only UDP is
 affected by this bridge argument.
 
+## Optional UDP session diagnostics
+
+Add `udp-stats=1` to a bridge's PT arguments to log a session summary
+on stderr when it closes. It reports DNS query attempts (empty or carrying
+KCP), wire byte counts, write failures, received datagrams, DNS parse errors,
+replies without a complete KCP packet, KCP packet bytes and deferred poll
+checks. Adaptive selection additionally reports each configured resolver
+by its one-based index, not its address, including matched outcomes,
+feedback timeouts, pending observations and separate latency estimates.
+
+These counters are for local testing, not remote analytics. KCP packet
+bytes include protocol overhead and retransmissions; they are not Tor
+application goodput. The summary itself contains no domain, keys, query
+names or payloads. Existing PT logs are not changed by this option.
+No additional logging occurs unless explicitly enabled.
+
 ## Original README
 
 Userspace DNS tunnel with support for DoH and DoT
