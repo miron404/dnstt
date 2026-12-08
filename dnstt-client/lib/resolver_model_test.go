@@ -63,3 +63,49 @@ func TestDNSModelKeepsPollHoldOutOfMinDataRTT(t *testing.T) {
 		t.Fatal("window out of bounds")
 	}
 }
+
+func TestDNSModelReplyWakeCoalesces(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := newResolverScheduler(1)
+	s.configureModelPacing(now)
+	for i := 0; i < 3; i++ {
+		q := resolverQueryKey{uint16(i), fmt.Sprint(i)}
+		s.recordStart(now, 0, q, true, false)
+		s.finish(now.Add(time.Millisecond), 0, q, true)
+	}
+	select {
+	case <-s.modelWake:
+	default:
+		t.Fatal("matched replies did not wake sender")
+	}
+	select {
+	case <-s.modelWake:
+		t.Fatal("notifications did not coalesce")
+	default:
+	}
+	s.finish(now, 0, resolverQueryKey{99, "unmatched"}, true)
+	select {
+	case <-s.modelWake:
+		t.Fatal("unmatched reply woke sender")
+	default:
+	}
+}
+
+func TestDNSModelTimeoutReleasesSlots(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := newResolverScheduler(1)
+	s.configureModelPacing(now)
+	s.model[0].observeRTT(now, 20*time.Millisecond, false)
+	for i := 0; i < dnsMinWindow; i++ {
+		s.recordStart(now, 0, resolverQueryKey{uint16(i), fmt.Sprint(i)}, true, false)
+	}
+	if i, _, wait := s.tryStart(now, resolverQueryKey{99, "blocked"}, true, false); i != -1 || wait <= 0 {
+		t.Fatal("full window admitted new query")
+	}
+	if i, tracked, wait := s.tryStart(now.Add(resolverFeedbackTimeout+time.Millisecond), resolverQueryKey{100, "recovery"}, true, false); i != 0 || !tracked || wait != 0 {
+		t.Fatalf("expired requests prevented recovery: %d %v %v", i, tracked, wait)
+	}
+	if s.paths[0].inflight != 1 {
+		t.Fatalf("expired transactions still counted: %d", s.paths[0].inflight)
+	}
+}

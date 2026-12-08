@@ -62,6 +62,7 @@ func (s *resolverScheduler) configureModelPacing(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.model = make([]dnsPathModel, len(s.paths))
+	s.modelWake = make(chan struct{}, 1)
 	for i := range s.autoRate {
 		s.autoRate[i].model = true
 	}

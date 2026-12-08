@@ -127,7 +127,10 @@ goodput or an implementation of BBR. The pacing rate remains 8–256 QPS.
 The window target is approximately 1.5 times the pacing rate times
 observed mixed-query reply latency, plus four, bounded to 8–256 queries.
 Two slots are reserved for KCP-carrying queries; empty polls defer when
-the remaining slots are full. Server hold is included in reply latency
+the remaining slots are full. Matched replies wake a blocked data sender;
+a bounded timer also permits timeout recovery. The window is an admission
+heuristic, not a fully specified loss-based congestion controller.
+Server hold is included in reply latency
 because held transactions occupy window slots. Ordinary DNS timeout
 and late-reply handling are unchanged. The estimator also records a
 recent minimum data-query reply time for future research, not for

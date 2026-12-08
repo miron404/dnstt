@@ -102,7 +102,7 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 	if i < 0 {
 		// At least one eligible path lacks a token. The floor is also a
 		// safety net if eligibility changes independently of the buckets.
-		if windowBlocked {
+		if windowBlocked || len(s.model) != 0 && delay == 0 {
 			// A reply or timeout may release a slot. Bound retry frequency
 			// rather than spinning when the token bucket already has credit.
 			if delay == 0 || delay > 10*time.Millisecond {

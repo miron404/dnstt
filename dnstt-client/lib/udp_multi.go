@@ -181,6 +181,8 @@ func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll 
 				timer.Stop()
 				return 0, net.ErrClosed, 0
 			case <-timer.C:
+			case <-c.adaptive.modelWake:
+				timer.Stop()
 			}
 			continue
 		}

@@ -107,6 +107,7 @@ type resolverScheduler struct {
 	pacing    []resolverBucket
 	autoRate  []autoRateController
 	model []dnsPathModel
+	modelWake chan struct{} // coalesced reply notifications to the sender
 }
 
 func newResolverScheduler(n int) *resolverScheduler {
@@ -293,6 +294,12 @@ func (s *resolverScheduler) finish(now time.Time, i int, query resolverQueryKey,
 			s.paths[i].matchedError++
 		}
 		s.update(now, i, q, usable)
+		if s.modelWake != nil {
+			select {
+			case s.modelWake <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 
