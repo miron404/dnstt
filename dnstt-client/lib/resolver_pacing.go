@@ -87,10 +87,29 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 			delay = wait
 		}
 	}
-	i := s.chooseAvailable(now, poll, func(i int) bool { return s.pacing[i].tokens >= 1 })
+	windowBlocked := false
+	i := s.chooseAvailable(now, poll, func(i int) bool {
+		if s.pacing[i].tokens < 1 {
+			return false
+		}
+		if len(s.model) != 0 && !s.model[i].allows(s.pacing[i].rate, s.paths[i].inflight, poll) {
+			s.model[i].waits++
+			windowBlocked = true
+			return false
+		}
+		return true
+	})
 	if i < 0 {
 		// At least one eligible path lacks a token. The floor is also a
 		// safety net if eligibility changes independently of the buckets.
+		if windowBlocked {
+			// A reply or timeout may release a slot. Bound retry frequency
+			// rather than spinning when the token bucket already has credit.
+			if delay == 0 || delay > 10*time.Millisecond {
+				delay = 10*time.Millisecond
+			}
+			return -1, false, max(delay, time.Millisecond)
+		}
 		return -1, false, max(delay, time.Microsecond)
 	}
 	s.pacing[i].tokens--

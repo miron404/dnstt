@@ -115,6 +115,25 @@ latency). Early feedback never removes the original DNS transaction or
 drops a late reply. This profile is experimental; it may underestimate
 capacity on high-delay paths. It is not the default.
 
+## Experimental DNS delivery model
+
+`udp-policy=adaptive;udp-qps=auto-model` adds a per-resolver outstanding
+query limit to the auto-delivery profile. It uses completed one-second
+send cohorts, measuring usable replies over the longer of the send
+sampling interval and reply arrival span (plus one nominal send interval).
+This is a conservative transaction delivery sample, not application
+goodput or an implementation of BBR. The pacing rate remains 8–256 QPS.
+
+The window target is approximately 1.5 times the pacing rate times
+observed mixed-query reply latency, plus four, bounded to 8–256 queries.
+Two slots are reserved for KCP-carrying queries; empty polls defer when
+the remaining slots are full. Server hold is included in reply latency
+because held transactions occupy window slots. Ordinary DNS timeout
+and late-reply handling are unchanged. The estimator also records a
+recent minimum data-query reply time for future research, not for
+current window admission. Diagnostics report delivery_qps, dns_window
+and dns_window_waits. This mode is opt-in and not a production default.
+
 ## Optional UDP session diagnostics
 
 Add `udp-stats=1` to a bridge's PT arguments to log a session summary

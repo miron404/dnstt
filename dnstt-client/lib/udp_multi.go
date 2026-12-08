@@ -103,6 +103,10 @@ func newPacedUDPConn(spec, rateSpec string) (*multiUDPConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if rateSpec == "auto-model" {
+		c.adaptive.configureModelPacing(time.Now())
+		return c, nil
+	}
 	if rateSpec == "auto" || rateSpec == "auto-delivery" {
 		c.adaptive.configureAutoPacing(time.Now(), rateSpec == "auto-delivery")
 		return c, nil

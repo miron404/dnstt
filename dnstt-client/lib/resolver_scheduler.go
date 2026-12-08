@@ -90,6 +90,9 @@ type resolverPath struct {
 	pacingRate    float64
 	rateIncreases uint64
 	rateDecreases uint64
+	deliveryQPS float64
+	dnsWindow int
+	windowWaits uint64
 }
 
 // resolverScheduler is feedback for path selection, not KCP retransmission
@@ -103,6 +106,7 @@ type resolverScheduler struct {
 	next      int
 	pacing    []resolverBucket
 	autoRate  []autoRateController
+	model []dnsPathModel
 }
 
 func newResolverScheduler(n int) *resolverScheduler {
@@ -120,11 +124,18 @@ func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, 
 	p := &s.paths[i]
 	p.inflight--
 	if len(s.autoRate) != 0 {
-		s.autoRate[i].observe(q.rateEpoch, usable && (q.rateDeadline.IsZero() || now.Before(q.rateDeadline)))
+		ok := usable && (q.rateDeadline.IsZero() || now.Before(q.rateDeadline))
+		if len(s.model) != 0 && ok && q.rateEpoch != 0 && q.rateEpoch == s.autoRate[i].epoch {
+			s.autoRate[i].recordReplyTime(now)
+		}
+		s.autoRate[i].observe(q.rateEpoch, ok)
 	}
 	if usable {
 		p.matchedOK++
 		elapsed := now.Sub(q.sent)
+		if len(s.model) != 0 {
+			s.model[i].observeRTT(now, elapsed, q.poll)
+		}
 		p.lastSuccess = now
 		p.success = 0.8*p.success + 0.2
 		p.failures = 0
@@ -307,6 +318,11 @@ func (s *resolverScheduler) copyPathsLocked() []resolverPath {
 		if len(s.autoRate) != 0 {
 			paths[i].rateIncreases = s.autoRate[i].increases
 			paths[i].rateDecreases = s.autoRate[i].decreases
+			paths[i].deliveryQPS = s.autoRate[i].deliveryQPS
+		}
+		if len(s.model) != 0 {
+			paths[i].dnsWindow = s.model[i].window(s.pacing[i].rate)
+			paths[i].windowWaits = s.model[i].waits
 		}
 	}
 	return paths

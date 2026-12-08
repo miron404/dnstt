@@ -20,6 +20,9 @@ const (
 // It does not interpret DNS feedback as authenticated KCP ACKs.
 type autoRateController struct {
 	delivery bool
+	model bool
+	firstReply, lastReply time.Time
+	deliveryQPS float64
 	epoch uint64
 	started time.Time
 	sent, completed, lost int
@@ -48,6 +51,13 @@ func (a *autoRateController) observe(epoch uint64, usable bool) {
 	}
 }
 
+func (a *autoRateController) recordReplyTime(now time.Time) {
+	if a.firstReply.IsZero() {
+		a.firstReply = now
+	}
+	a.lastReply = now
+}
+
 func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 	if a.started.IsZero() || now.Sub(a.started) < autoSamplePeriod || a.completed != a.sent {
 		return
@@ -56,6 +66,9 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 	if a.sent >= autoMinSamples {
 		loss := float64(a.lost) / float64(a.sent)
 		saturated := float64(a.sent) >= 0.75*rate
+		if a.model {
+			a.deliveryQPS = cohortDeliveryRate(a.sent-a.lost, a.firstReply, a.lastReply, rate)
+		}
 		switch {
 		case loss >= 0.15:
 			target := math.Floor(rate*0.7)
@@ -63,14 +76,22 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 			// one multiplicative cut. Bound by observed delivery plus a
 			// small margin, but only on a heavily loaded cohort.
 			if a.delivery && saturated && loss >= 0.25 {
-				target = min(target, math.Ceil(float64(a.sent-a.lost)*1.1))
+				observed := float64(a.sent-a.lost)
+				if a.model {
+					observed = a.deliveryQPS
+				}
+				target = min(target, math.Ceil(observed*1.1))
 			}
 			rate = max(autoMinQPS, target)
 		case loss <= 0.05 && saturated:
-			rate = min(autoMaxQPS, max(rate+4, math.Ceil(rate*1.25)))
+			if !a.model || a.deliveryQPS >= 0.70*rate {
+				rate = min(autoMaxQPS, max(rate+4, math.Ceil(rate*1.25)))
+			}
 		case a.delivery && loss <= 0.10 && saturated:
 			// Modest independent loss need not prevent all exploration.
-			rate = min(autoMaxQPS, max(rate+2, math.Ceil(rate*1.10)))
+			if !a.model || a.deliveryQPS >= 0.65*rate {
+				rate = min(autoMaxQPS, max(rate+2, math.Ceil(rate*1.10)))
+			}
 		}
 	}
 	if rate > b.rate {
@@ -85,6 +106,7 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 	b.tokens = min(b.tokens, b.burst)
 	a.started = time.Time{}
 	a.sent, a.completed, a.lost = 0, 0, 0
+	a.firstReply, a.lastReply = time.Time{}, time.Time{}
 }
 
 func (s *resolverScheduler) configureAutoPacing(now time.Time, delivery bool) {

@@ -1,0 +1,65 @@
+package dnstt_client
+
+import (
+	"fmt"
+	"testing"
+	"time"
+)
+
+func TestCohortDeliveryRate(t *testing.T) {
+	now := time.Unix(100, 0)
+	if got := cohortDeliveryRate(80, now, now.Add(time.Millisecond), 100); got != 80 {
+		t.Fatalf("compressed delivery sample %v", got)
+	}
+	if got := cohortDeliveryRate(80, now, now.Add(1990*time.Millisecond), 100); got < 39.99 || got > 40.01 {
+		t.Fatalf("stretched delivery sample %v", got)
+	}
+	if got := cohortDeliveryRate(0, now, now, 100); got != 0 {
+		t.Fatalf("empty delivery sample %v", got)
+	}
+}
+
+func TestDNSModelAdmission(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := newResolverScheduler(1)
+	s.configureModelPacing(now)
+	s.model[0].observeRTT(now, 20*time.Millisecond, false)
+	// Give the scheduler more tokens than slots to isolate admission.
+	s.pacing[0].tokens = 100
+	s.pacing[0].burst = 100
+	limit := s.model[0].window(s.pacing[0].rate)
+	for j := 0; j < limit-dnsDataReserve; j++ {
+		i, tracked, wait := s.tryStart(now, resolverQueryKey{uint16(j), fmt.Sprint(j)}, true, true)
+		if i != 0 || !tracked || wait != 0 {
+			t.Fatalf("poll %d: %d %v %v", j, i, tracked, wait)
+		}
+	}
+	if i, _, wait := s.tryStart(now, resolverQueryKey{100, "poll"}, true, true); i != -1 || wait < time.Millisecond {
+		t.Fatalf("poll used reserved slots: %d %v", i, wait)
+	}
+	for j := 0; j < dnsDataReserve; j++ {
+		if i, tracked, wait := s.tryStart(now, resolverQueryKey{uint16(200+j), "data"}, true, false); i != 0 || !tracked || wait != 0 {
+			t.Fatalf("data reserve unavailable: %d %v %v", i, tracked, wait)
+		}
+	}
+	if i, _, wait := s.tryStart(now, resolverQueryKey{300, "data"}, true, false); i != -1 || wait <= 0 {
+		t.Fatal("data exceeded window")
+	}
+	s.finish(now.Add(20*time.Millisecond), 0, resolverQueryKey{0, "0"}, true)
+	if i, tracked, wait := s.tryStart(now.Add(20*time.Millisecond), resolverQueryKey{301, "data"}, true, false); i != 0 || !tracked || wait != 0 {
+		t.Fatalf("reply did not release slot: %d %v %v", i, tracked, wait)
+	}
+}
+
+func TestDNSModelKeepsPollHoldOutOfMinDataRTT(t *testing.T) {
+	now := time.Unix(100, 0)
+	var m dnsPathModel
+	m.observeRTT(now, 80*time.Millisecond, false)
+	m.observeRTT(now.Add(time.Second), time.Second, true)
+	if m.minDataRTT != 80*time.Millisecond || m.replyRTT <= m.minDataRTT {
+		t.Fatal("poll hold affected minimum data RTT")
+	}
+	if m.window(256) > dnsMaxWindow || m.window(8) < dnsMinWindow {
+		t.Fatal("window out of bounds")
+	}
+}
