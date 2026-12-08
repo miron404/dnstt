@@ -74,7 +74,7 @@ func (c *DNSPacketConn) startAdaptiveKCPWindow(conn *kcp.UDPSession) func() {
 				p := multi.adaptive.peekPaths()[0]
 				depth, _ := c.OutgoingQueueDepth(c.peer)
 				_, drops := c.QueueDrops()
-				fresh := !p.lastSuccess.IsZero() && now.Sub(p.lastSuccess) <= 5*time.Second && !now.Before(p.cooldownUntil)
+				fresh := !p.lastDataSuccess.IsZero() && now.Sub(p.lastDataSuccess) <= 5*time.Second && !now.Before(p.cooldownUntil)
 				previous := w.current
 				next := w.update(p.pacingRate, p.latency, depth, drops, fresh)
 				if next == previous {

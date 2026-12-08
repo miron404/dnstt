@@ -81,6 +81,7 @@ type resolverPath struct {
 	failures      int
 	lastAttempt   time.Time
 	lastSuccess   time.Time
+	lastDataSuccess time.Time
 	cooldownUntil time.Time
 	attempts      uint64
 	matchedOK     uint64
@@ -131,6 +132,8 @@ func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, 
 		latency := &p.latency
 		if q.poll {
 			latency = &p.pollLatency
+		} else {
+			p.lastDataSuccess = now
 		}
 		if *latency == 0 {
 			*latency = max(elapsed, time.Millisecond)

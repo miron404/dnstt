@@ -354,7 +354,7 @@ def run_window_experiments(socks_address, pubkey, server_address, scenario):
     relay = {"rate": rate, "burst": 8, "delay": delay,
              "reply_delay": reply_delay, "drop_every": drop_every}
     for trial in range(2):
-        windows = [64, 32, 16, 8] if trial == 0 else [8, 16, 32, 64]
+        windows = [64, 32, 16, 8, "auto"] if trial == 0 else ["auto", 8, 16, 32, 64]
         for window in windows:
             label = f"{scenario}/window-{window}/trial-{trial+1}"
             options = (f"udp-policy=adaptive;poll=warm;udp-qps={rate};"
@@ -431,6 +431,8 @@ def main():
                         raise RuntimeError("missing opt-in UDP session diagnostics")
                     if args.window_scenario and not any("sample=1" in line and "kcp_rto_ms=" in line for line in summaries):
                         raise RuntimeError("missing periodic KCP diagnostics")
+                    if args.window_scenario and not any("kcp_window_increases=" in line for line in summaries):
+                        raise RuntimeError("missing window-controller diagnostics")
                     for line in summaries:
                         print(line, flush=True)
             finally:
