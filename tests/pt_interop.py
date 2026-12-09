@@ -487,6 +487,29 @@ def run_warm_experiments(socks_address, pubkey, server_address, scenario):
                               f"rate_drops={delta[2]} bytes={size}",flush=True)
 
 
+def run_ack_experiments(socks_address, pubkey, server_address, scenario):
+    scenarios = {
+        "fast": (256, 0.04, 0.04, 0, True, 256*1024),
+        "limited": (64, 0.04, 0.04, 0, True, 128*1024),
+        "high-rtt": (128, 0.30, 0.30, 0, True, 128*1024),
+        "echo-loss": (64, 0.04, 0.26, 19, False, 32*1024),
+    }
+    rate, delay, reply_delay, drop_every, download, size = scenarios[scenario]
+    relay = {"rate": rate, "burst": 8, "delay": delay,
+             "reply_delay": reply_delay, "drop_every": drop_every}
+    for trial in range(3):
+        candidates = [(profile, ack) for profile in (f"fixed{rate}", "auto-model", "auto-probe")
+                      for ack in (0,1)]
+        random.Random(20261212+trial).shuffle(candidates)
+        for profile, ack in candidates:
+            label = f"ack-{scenario}/{profile}-ack{ack}/trial-{trial+1}"
+            pacing = profile[5:] if profile.startswith("fixed") else profile
+            options = (f"udp-policy=adaptive;poll=warm;udp-qps={pacing};"
+                       f"udp-kcp-window=64;udp-ack-nodelay={ack};udp-stats-interval=1s")
+            run_case(socks_address, pubkey, server_address, label, options,
+                     False, relay, size=size, single=True, download=download)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=Path)
@@ -495,6 +518,7 @@ def main():
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
     parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery"])
     parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow", "warm-fast", "warm-limited"])
+    parser.add_argument("--ack-scenario", choices=["fast", "limited", "high-rtt", "echo-loss"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -508,6 +532,8 @@ def main():
         )
         pubkey = public.read_text().strip()
         handler = DownloadHandler if args.window_scenario in ("download32", "download600") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow") else EchoHandler
+        if args.ack_scenario and args.ack_scenario != "echo-loss":
+            handler = DownloadHandler
         if args.model_scenario in ("warm-fast", "warm-limited"):
             handler = WarmDownloadHandler
         with EchoServer(("127.0.0.1", 0), handler) as echo:
@@ -538,7 +564,9 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        if args.model_scenario in ("warm-fast", "warm-limited"):
+                        if args.ack_scenario:
+                            run_ack_experiments(socks_address, pubkey, server_address, args.ack_scenario)
+                        elif args.model_scenario in ("warm-fast", "warm-limited"):
                             run_warm_experiments(socks_address, pubkey, server_address, args.model_scenario)
                         elif args.model_scenario:
                             run_model_experiments(socks_address, pubkey, server_address, args.model_scenario)
@@ -570,6 +598,10 @@ def main():
                         for marker in ("shadow_legacy_epoch_zero=", "unique_downlink_push_bytes="):
                             if not any(marker in line for line in summaries):
                                 raise RuntimeError(f"missing research diagnostics: {marker}")
+                    if args.ack_scenario:
+                        timing = [line for line in summaries if " udp-stats ack_timing_samples=" in line]
+                        if len(timing) != 18 or any("ack_timing_samples=0 " in line for line in timing):
+                            raise RuntimeError(f"missing ACK timing summaries: {len(timing)}")
                     for line in summaries:
                         print(line, flush=True)
             finally:
