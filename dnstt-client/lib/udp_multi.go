@@ -217,7 +217,7 @@ func (c *multiUDPConn) writeTracked(p []byte, key resolverQueryKey, valid, poll 
 		}
 		n, err := c.WriteToUDPAddrPort(p, c.resolvers[i])
 		if err != nil && tracked {
-			c.adaptive.finish(time.Now(), i, key, false)
+			c.adaptive.finishOutcome(time.Now(), i, key, replyLocalWrite)
 		}
 		return n, err, 0
 	}
@@ -231,8 +231,8 @@ func (c *multiUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		if i, ok := c.allowed[normalizeResolver(addr)]; ok {
 			if c.adaptive != nil {
-				if key, valid, usable := resolverDNSReply(p[:n]); valid {
-					c.adaptive.finish(time.Now(), i, key, usable)
+				if key, valid, outcome := classifyResolverReply(p[:n]); valid {
+					c.adaptive.finishOutcome(time.Now(), i, key, outcome)
 				}
 			}
 			return n, turbotunnel.DummyAddr{}, nil

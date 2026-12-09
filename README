@@ -737,3 +737,14 @@ The joint-* matrix now includes auto-delay alongside 64, 16 and auto
 (96 total transfers), and asserts valid queue-age tracking for every
 auto-delay session. Baseline interoperability additionally exercises
 auto-delay with diagnostics disabled.
+
+
+Field follow-up diagnostics: adaptive UDP reports matched DNS SERVFAIL,
+REFUSED, NXDOMAIN, TC, other header RCODE, invalid answer and local write
+failure separately (TC takes precedence). Unmatched parseable replies
+with a valid TXT question include duplicates, late replies and untracked
+transactions; they are not a pure late-reply count. Invalid DNS wire and
+invalid questions are not classified as matched outcomes. Header RCODE
+does not include extended EDNS RCODE. Existing success/failure decisions,
+timeout semantics and forwarding of replies remain unchanged. No
+resolver names, addresses or contents are included in these counters.

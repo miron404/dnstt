@@ -196,3 +196,33 @@ func TestResolverSchedulerBoundsUnverifiedProbes(t *testing.T) {
 		t.Fatalf("bootstrap fallback did not choose usable path: %d", i)
 	}
 }
+
+func TestResolverReplyOutcomeClassification(t *testing.T) {
+	name,err:=dns.ParseName("a.t.example.com")
+	if err!=nil { t.Fatal(err) }
+	for _,tc:=range []struct{flags uint16; want resolverOutcome}{
+		{0x8002,replyServfail},{0x8003,replyNXDomain},{0x8005,replyRefused},
+		{0x8001,replyOtherRcode},{0x8202,replyTruncated},{0x8000,replyInvalidAnswer},
+	} {
+		m:=dns.Message{ID:1,Flags:tc.flags,Question:[]dns.Question{{Name:name,Type:dns.RRTypeTXT,Class:dns.ClassIN}}}
+		wire,err:=m.WireFormat()
+		if err!=nil { t.Fatal(err) }
+		_,valid,got:=classifyResolverReply(wire)
+		if !valid || got!=tc.want { t.Fatalf("flags %x: %v %v",tc.flags,valid,got) }
+	}
+}
+
+func TestResolverOutcomesKeepFeedbackSemantics(t *testing.T) {
+	s:=newResolverScheduler(1)
+	now:=time.Unix(100,0)
+	for i,outcome:=range []resolverOutcome{replyServfail,replyLocalWrite,replyUsable} {
+		q:=resolverQueryKey{uint16(i),"a"}
+		s.start(now,q,true,false)
+		s.finishOutcome(now.Add(time.Millisecond),0,q,outcome)
+		s.finishOutcome(now.Add(2*time.Millisecond),0,q,outcome)
+	}
+	p:=s.peekPaths()[0]
+	if p.matchedError!=2 || p.matchedOK!=1 || p.inflight!=0 || p.outcomes[replyServfail]!=1 || p.outcomes[replyLocalWrite]!=1 || p.unmatchedReplies!=2 {
+		t.Fatalf("incorrect outcome accounting: %+v",p)
+	}
+}

@@ -48,22 +48,59 @@ func resolverDNSKey(p []byte, response bool) (resolverQueryKey, bool) {
 
 // A DNS error or malformed answer is not evidence that a resolver can
 // carry this tunnel. Empty, correctly encoded TXT answers are successes.
+// Keep the old boolean interface for existing callers and tests.
 func resolverDNSReply(p []byte) (key resolverQueryKey, valid, usable bool) {
+	key,valid,outcome:=classifyResolverReply(p)
+	return key,valid,outcome==replyUsable
+}
+
+type resolverOutcome uint8
+
+const (
+	replyOther resolverOutcome = iota
+	replyUsable
+	replyServfail
+	replyRefused
+	replyNXDomain
+	replyTruncated
+	replyOtherRcode
+	replyInvalidAnswer
+	replyLocalWrite
+	replyOutcomeCount
+)
+
+func classifyResolverReply(p []byte) (key resolverQueryKey, valid bool, outcome resolverOutcome) {
 	msg, err := dns.MessageFromWireFormat(p)
 	if err != nil || msg.Flags&0x8000 == 0 {
 		return
 	}
 	key, valid = messageQueryKey(&msg)
-	if !valid || msg.Rcode() != dns.RcodeNoError || msg.Flags&0x0200 != 0 || len(msg.Answer) != 1 {
+	if !valid {
 		return
 	}
-	a := msg.Answer[0]
-	if a.Type != dns.RRTypeTXT || a.Class != dns.ClassIN || strings.ToLower(a.Name.String()) != key.name {
-		return
+	// Prioritize truncation when TC and a nonzero RCODE coexist.
+	if msg.Flags&0x0200 != 0 {
+		return key,true,replyTruncated
 	}
-	_, err = dns.DecodeRDataTXT(a.Data)
-	usable = err == nil
-	return
+	switch msg.Rcode() {
+	case 2: return key,true,replyServfail
+	case 3: return key,true,replyNXDomain
+	case 5: return key,true,replyRefused
+	case dns.RcodeNoError:
+	default: return key,true,replyOtherRcode
+	}
+	if len(msg.Answer)!=1 {
+		return key,true,replyInvalidAnswer
+	}
+	a:=msg.Answer[0]
+	if a.Type!=dns.RRTypeTXT || a.Class!=dns.ClassIN || strings.ToLower(a.Name.String())!=key.name {
+		return key,true,replyInvalidAnswer
+	}
+	_,err=dns.DecodeRDataTXT(a.Data)
+	if err!=nil {
+		return key,true,replyInvalidAnswer
+	}
+	return key,true,replyUsable
 }
 
 type resolverObservation struct {
@@ -92,6 +129,8 @@ type resolverPath struct {
 	attempts      uint64
 	matchedOK     uint64
 	matchedError  uint64
+	outcomes [replyOutcomeCount]uint64
+	unmatchedReplies uint64
 	timeouts      uint64
 	pacingRate    float64
 	rateIncreases uint64
@@ -346,11 +385,19 @@ func (s *resolverScheduler) recordStart(now time.Time, i int, query resolverQuer
 }
 
 func (s *resolverScheduler) finish(now time.Time, i int, query resolverQueryKey, usable bool) {
+	outcome:=replyOther
+	if usable { outcome=replyUsable }
+	s.finishOutcome(now,i,query,outcome)
+}
+
+func (s *resolverScheduler) finishOutcome(now time.Time,i int,query resolverQueryKey,outcome resolverOutcome) {
+	usable:=outcome==replyUsable
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := resolverPendingKey{i, query}
 	if q, ok := s.pending[key]; ok {
 		delete(s.pending, key)
+		s.paths[i].outcomes[outcome]++
 		if !usable {
 			s.paths[i].matchedError++
 		}
@@ -361,6 +408,8 @@ func (s *resolverScheduler) finish(now time.Time, i int, query resolverQueryKey,
 			default:
 			}
 		}
+	} else if outcome!=replyLocalWrite {
+		s.paths[i].unmatchedReplies++
 	}
 }
 
