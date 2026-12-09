@@ -238,3 +238,36 @@ func TestModelEarlyReleaseOutsideCohort(t *testing.T) {
 		t.Fatalf("outside-cohort credit not released: %+v",s.paths[0])
 	}
 }
+
+func TestIndependentDNSWindow(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := newResolverScheduler(1)
+	if err := s.configureDNSWindow("16"); err == nil {
+		t.Fatal("unpaced window accepted")
+	}
+	s.configurePacing([]int{128}, now)
+	for _, bad := range []string{"7", "257", "x", "0"} {
+		if err := s.configureDNSWindow(bad); err == nil {
+			t.Fatalf("invalid window accepted: %s", bad)
+		}
+	}
+	if err := s.configureDNSWindow("16"); err != nil {
+		t.Fatal(err)
+	}
+	for i:=0;i<16;i++ {
+		s.recordStart(now,0,resolverQueryKey{uint16(i),fmt.Sprint(i)},true,false)
+	}
+	if i,_,wait:=s.tryStart(now,resolverQueryKey{99,"blocked"},true,false); i!=-1 || wait<=0 {
+		t.Fatal("fixed window was exceeded")
+	}
+	s.finish(now.Add(80*time.Millisecond),0,resolverQueryKey{0,"0"},true)
+	if i,tracked,wait:=s.tryStart(now.Add(80*time.Millisecond),resolverQueryKey{100,"next"},true,false); i!=0 || !tracked || wait!=0 {
+		t.Fatalf("released slot not usable: %d %v %v",i,tracked,wait)
+	}
+	if s.pacing[0].rate!=128 || len(s.autoRate)!=0 || s.model[0].window(128)!=16 {
+		t.Fatal("window changed fixed rate policy")
+	}
+	if err:=s.configureDNSWindow("model"); err!=nil || s.model[0].fixedWindow!=0 {
+		t.Fatal("model window unavailable",err)
+	}
+}

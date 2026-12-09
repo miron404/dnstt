@@ -636,3 +636,12 @@ Research diagnostics (when udp-stats is enabled):
   statistically conclusive performance test; fixed-QPS modes do not
   impose the model's DNS window. The independent DNS-window comparison
   and warm-session workloads are deferred.
+
+
+For independent pacing/window experiments, `udp-dns-window=model` enables
+the model's DNS admission heuristic at a fixed QPS, while
+`udp-dns-window=16` fixes the per-resolver admission window (8–256).
+Requires paced UDP. Empty polls reserve two slots for KCP traffic.
+Existing profiles without this argument retain their original behavior.
+The download-window-fast/slow CI scenarios compare no DNS window, model,
+16 and 64 at two fixed rates, three seeded randomized blocks per scenario.

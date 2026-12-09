@@ -275,6 +275,19 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				return
 			}
 
+			if value, present := local.Req.Args.Get("udp-dns-window"); present {
+				multi, ok := pconn.(*multiUDPConn)
+				if !ok || !multi.isPaced() {
+					log.Print("udp-dns-window requires paced UDP")
+					_ = local.Reject()
+					return
+				}
+				if err := multi.adaptive.configureDNSWindow(value); err != nil {
+					log.Print(err)
+					_ = local.Reject()
+					return
+				}
+			}
 			if autoKCPWindow {
 				multi, ok := pconn.(*multiUDPConn)
 				if !ok || !multi.isPaced() || len(multi.resolvers) != 1 {

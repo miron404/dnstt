@@ -388,6 +388,8 @@ def run_model_experiments(socks_address, pubkey, server_address, scenario):
         "download80": ({"rate": 64, "burst": 8, "delay": 0.04}, True, 128*1024),
         "download-fast": ({"rate": 256, "burst": 8, "delay": 0.04}, True, 256*1024),
         "download-fast-fixed": ({"rate": 256, "burst": 8, "delay": 0.04}, True, 256*1024),
+        "download-window-fast": ({"rate": 256, "burst": 8, "delay": 0.04}, True, 256*1024),
+        "download-window-slow": ({"rate": 128, "burst": 8, "delay": 0.30}, True, 128*1024),
         "download-limited": ({"rate": 25, "burst": 8, "delay": 0.04}, True, 32*1024),
         "echo-loss": ({"rate": 64, "burst": 8, "delay": 0.04,
                        "reply_delay": 0.26, "drop_every": 19}, False, 32*1024),
@@ -395,8 +397,14 @@ def run_model_experiments(socks_address, pubkey, server_address, scenario):
     relay, download, size = scenarios[scenario]
     failures = []
     fixed_comparison = scenario == "download-fast-fixed"
-    for trial in range(3 if fixed_comparison else 2):
-        if fixed_comparison:
+    window_comparison = scenario.startswith("download-window-")
+    for trial in range(3 if fixed_comparison or window_comparison else 2):
+        if window_comparison:
+            rates = [128,256] if scenario.endswith("fast") else [64,128]
+            profiles = [f"fixed{rate}-window-{window}" for rate in rates
+                        for window in ("none","model","16","64")]
+            random.Random(20261210 + trial).shuffle(profiles)
+        elif fixed_comparison:
             profiles = ["unpaced", "fixed32", "fixed64", "fixed128", "fixed256",
                         "auto-model", "auto-startup", "auto-model-no-stats"]
             random.Random(20261209 + trial).shuffle(profiles)
@@ -409,7 +417,12 @@ def run_model_experiments(socks_address, pubkey, server_address, scenario):
             options = "udp-policy=adaptive;poll=warm;udp-stats-interval=1s"
             if fixed_comparison:
                 options += ";udp-kcp-window=64"
-            if profile.startswith("fixed"):
+            if window_comparison:
+                rate, window = profile[5:].split("-window-")
+                options += f";udp-kcp-window=64;udp-qps={rate}"
+                if window != "none":
+                    options += f";udp-dns-window={window}"
+            elif profile.startswith("fixed"):
                 options += f";udp-qps={profile[5:]}"
             elif profile == "auto-model-no-stats":
                 options = "udp-policy=adaptive;poll=warm;udp-kcp-window=64;udp-qps=auto-model"
@@ -432,7 +445,7 @@ def main():
     parser.add_argument("--resolver-experiment", action="store_true")
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
     parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery"])
-    parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed"])
+    parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -445,7 +458,7 @@ def main():
             check=True, timeout=10,
         )
         pubkey = public.read_text().strip()
-        handler = DownloadHandler if args.window_scenario in ("download32", "download600") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed") else EchoHandler
+        handler = DownloadHandler if args.window_scenario in ("download32", "download600") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow") else EchoHandler
         with EchoServer(("127.0.0.1", 0), handler) as echo:
             worker = threading.Thread(target=echo.serve_forever, daemon=True)
             worker.start()

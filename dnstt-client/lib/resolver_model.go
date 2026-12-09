@@ -1,7 +1,9 @@
 package dnstt_client
 
 import (
+	"fmt"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -32,6 +34,7 @@ type dnsPathModel struct {
 	minDataStamp time.Time
 	waits uint64
 	earlyRelease bool
+	fixedWindow int
 }
 
 func (m *dnsPathModel) observeRTT(now time.Time, rtt time.Duration, poll bool) {
@@ -47,6 +50,9 @@ func (m *dnsPathModel) observeRTT(now time.Time, rtt time.Duration, poll bool) {
 }
 
 func (m *dnsPathModel) window(rate float64) int {
+	if m.fixedWindow != 0 {
+		return m.fixedWindow
+	}
 	rtt := m.replyRTT
 	if rtt == 0 {
 		rtt = resolverInitialLatency
@@ -89,4 +95,31 @@ func (s *resolverScheduler) configureRecoveryPacing(now time.Time) {
 	for i := range s.model {
 		s.model[i].earlyRelease = true
 	}
+}
+
+// configureDNSWindow permits independent rate/window experiments.
+// Called only before the DNS workers start. Existing model profiles
+// retain their rate policy and recovery settings.
+func (s *resolverScheduler) configureDNSWindow(spec string) error {
+	fixed := 0
+	if spec != "model" {
+		n, err := strconv.Atoi(spec)
+		if err != nil || n < dnsMinWindow || n > dnsMaxWindow {
+			return fmt.Errorf("udp-dns-window must be model or an integer between %d and %d", dnsMinWindow, dnsMaxWindow)
+		}
+		fixed = n
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pacing) == 0 {
+		return fmt.Errorf("udp-dns-window requires pacing")
+	}
+	if len(s.model) == 0 {
+		s.model = make([]dnsPathModel, len(s.paths))
+		s.modelWake = make(chan struct{}, 1)
+	}
+	for i := range s.model {
+		s.model[i].fixedWindow = fixed
+	}
+	return nil
 }
