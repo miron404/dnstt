@@ -796,3 +796,11 @@ cancelled when a window shrinks. The existing two-slot KCP reserve,
 rate policy, deadlines and early-release semantics remain unchanged.
 This is an admission window, not a universal hard outstanding limit.
 The bounded mode logs its base reply estimate separately.
+
+Bounded-window comparison: model, probe and known fixed rate each
+with model/ bounded DNS admission, plus auto-delivery with model DNS
+admission as a feedback comparator. All use warm polling and KCP
+auto-delay. Five scenarios x three randomized blocks x seven profiles
+(105 transfers). Fixed rate is an oracle comparator, not a proposed
+automatic algorithm. Requires window and outcome summaries and adds
+a no-stats baseline smoke test. No production defaults change.

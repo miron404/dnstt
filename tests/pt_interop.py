@@ -641,6 +641,32 @@ def run_field_interactive(socks_address,pubkey,server_address,scenario):
                               f"queries={a.queries-before[0]} synthetic_errors={a.synthetic_errors-before[1]} bytes={size}",flush=True)
 
 
+def run_bounded_window_experiments(socks_address,pubkey,server_address,scenario):
+    scenarios={
+        "clean": ({"rate":128,"burst":8,"delay":0.04},True,256*1024),
+        "tail": ({"rate":128,"burst":8,"delay":0.04,"tail_every":9,"tail_delay":0.8},True,256*1024),
+        "overload": ({"rate":128,"burst":8,"delay":0.04,"limit_rcode":2},True,256*1024),
+        "high-rtt": ({"rate":128,"burst":8,"delay":0.30},True,128*1024),
+        "mixed-echo": ({"rate":96,"burst":8,"delay":0.04,"limit_rcode":5,"error_every":17,
+                        "tail_every":11,"tail_delay":0.6},False,32*1024),
+    }
+    relay,download,size=scenarios[scenario]
+    rate=relay["rate"]
+    candidates=[(p,w) for p in ("auto-model","auto-probe",str(rate)) for w in ("model","bounded")]
+    # Same DNS model window, but no arrival-span gate on growth.
+    # This is a comparator, not a pure one-line ablation of auto-model.
+    candidates.append(("auto-delivery","model"))
+    for trial in range(3):
+        order=list(candidates)
+        random.Random(20261209+trial).shuffle(order)
+        for profile,window in order:
+            label=f"bounded-{scenario}/{profile}-{window}/trial-{trial+1}"
+            options=(f"udp-policy=adaptive;poll=warm;udp-qps={profile};"
+                     f"udp-kcp-window=auto-delay;udp-dns-window={window};udp-stats-interval=1s")
+            run_case(socks_address,pubkey,server_address,label,options,False,relay,
+                     size=size,single=True,download=download)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=Path)
@@ -651,6 +677,7 @@ def main():
     parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow", "warm-fast", "warm-limited"])
     parser.add_argument("--ack-scenario", choices=["fast", "limited", "high-rtt", "echo-loss"])
     parser.add_argument('--field-scenario',choices=['servfail','overload','delay-tail','mixed-echo','interactive-clean','interactive-mixed'])
+    parser.add_argument('--bounded-scenario',choices=['clean','tail','overload','high-rtt','mixed-echo'])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -664,6 +691,8 @@ def main():
         )
         pubkey = public.read_text().strip()
         handler = DownloadHandler if args.window_scenario in ("download32", "download600", "joint-download") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow") else EchoHandler
+        if args.bounded_scenario and args.bounded_scenario!="mixed-echo":
+            handler=DownloadHandler
         if args.field_scenario and args.field_scenario!="mixed-echo":
             handler=WarmDownloadHandler if args.field_scenario.startswith("interactive-") else DownloadHandler
         if args.ack_scenario and args.ack_scenario != "echo-loss":
@@ -698,7 +727,9 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        if args.field_scenario and args.field_scenario.startswith('interactive-'):
+                        if args.bounded_scenario:
+                            run_bounded_window_experiments(socks_address,pubkey,server_address,args.bounded_scenario)
+                        elif args.field_scenario and args.field_scenario.startswith('interactive-'):
                             run_field_interactive(socks_address,pubkey,server_address,args.field_scenario)
                         elif args.field_scenario:
                             run_field_experiments(socks_address,pubkey,server_address,args.field_scenario)
@@ -724,6 +755,7 @@ def main():
                             run_case(socks_address, pubkey, server_address, "probe-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto-probe;udp-stats=1", False, size=16*1024)
                             run_case(socks_address, pubkey, server_address, "delay-window-no-stats", "udp-policy=adaptive;poll=warm;udp-qps=auto-probe;udp-kcp-window=auto-delay", False, size=16*1024, single=True)
                             run_case(socks_address, pubkey, server_address, "ack-aware-no-stats", "udp-policy=adaptive;poll=ack-aware;udp-qps=auto-model", False, size=16*1024, single=True)
+                            run_case(socks_address, pubkey, server_address, "bounded-window-no-stats", "udp-policy=adaptive;poll=warm;udp-qps=auto-model;udp-dns-window=bounded", False, size=16*1024, single=True)
                     stats = (root / "client-state" / "stderr.log").read_text()
                     # Only print the new aggregate diagnostic lines, not the
                     # PT's other logs (which may contain bridge arguments).
@@ -759,6 +791,11 @@ def main():
                             if token.startswith(("dns_servfail=","dns_refused="))
                         ):
                             raise RuntimeError("no synthetic DNS errors matched")
+                    if args.bounded_scenario:
+                        windows=[line for line in summaries if " udp-stats dns_bounded_resolver_index=" in line]
+                        outcomes=[line for line in summaries if " udp-stats dns_outcome_resolver_index=" in line]
+                        if len(windows)!=9 or len(outcomes)!=21:
+                            raise RuntimeError(f"incomplete window telemetry: {len(windows)}/{len(outcomes)}")
                     for line in summaries:
                         print(line, flush=True)
             finally:
