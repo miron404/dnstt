@@ -715,3 +715,20 @@ a downstream-only transfer at 256 QPS. Original server settings remain
 unchanged. Queue timing is required for every trial. This distinguishes
 the benefit of adapting KCP admission from the benefit of DNS pacing
 probes, rather than attributing both to a single combined profile.
+
+
+`udp-kcp-window=auto-delay` is an experimental alternative to auto for
+a single paced UDP resolver. It retains the same 8–64 KCP send window
+and BDP-like target, but samples the age of the oldest locally admitted
+KCP packet every 100 ms, including one held by the DNS sender awaiting
+pacing. The age budget is max(100ms, min(250ms, data_reply_EWMA/3),
+2/rate). Two consecutive excessive-age samples with at least two
+outstanding local packets cause a 25% reduction, with a 300ms cooldown
+for repeated age cuts and growth. Local drops override cooldown.
+An isolated blocked packet suppresses growth, not age-driven cuts.
+Age tracking is bounded, independent of stats, and uses the existing
+single-peer FIFO without changing queue size, admission or ordering.
+On tracking mismatch/overflow it falls back to depth control. The
+100ms update period also differs from the original 250ms auto profile,
+so an observed difference cannot be attributed solely to the age metric.
+No defaults or server settings change.

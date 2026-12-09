@@ -71,6 +71,7 @@ func (c *DNSPacketConn) logUDPStats() {
 	s.logReplyComposition("")
 	s.logACKTiming("")
 	s.logQueueTiming("")
+	c.logQueueAge("")
 	log.Printf("udp-stats kcp_send_window=%d kcp_window_increases=%d kcp_window_decreases=%d", s.kcpWindow.Load(), s.kcpWindowIncreases.Load(), s.kcpWindowDecreases.Load())
 	if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 		if multi.isPaced() {
@@ -131,6 +132,7 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 				s.logReplyComposition(prefix)
 				s.logACKTiming(prefix)
 				s.logQueueTiming(prefix)
+				c.logQueueAge(prefix)
 				last, previousQueries, previousReplies = now, queries, replies
 			}
 		}
@@ -189,4 +191,10 @@ func (s *udpSessionStats) logQueueTiming(prefix string) {
 	a:=s.queueTiming.snapshot()
 	log.Printf("udp-stats %squeue_timing_samples=%d queue_timing_unmatched=%d queue_timing_overflow=%d queue_timing_total_us=%d queue_timing_max_us=%d queue_ack_samples=%d queue_ack_total_us=%d queue_ack_max_us=%d queue_push_samples=%d queue_push_total_us=%d queue_push_max_us=%d dns_send_samples=%d dns_send_total_us=%d dns_send_max_us=%d kcp_output_push=%d kcp_output_repeat_before_udp=%d kcp_output_repeat_after_udp=%d kcp_output_history_evictions=%d",
 		prefix,a.all.count,a.unmatched,a.overflow,a.all.total.Microseconds(),a.all.max.Microseconds(),a.ack.count,a.ack.total.Microseconds(),a.ack.max.Microseconds(),a.push.count,a.push.total.Microseconds(),a.push.max.Microseconds(),a.send.count,a.send.total.Microseconds(),a.send.max.Microseconds(),a.outputPush,a.repeatBefore,a.repeatAfter,a.evictions)
+}
+
+func (c *DNSPacketConn) logQueueAge(prefix string) {
+	if c.queueAge==nil { return }
+	age,count,valid:=c.queueAge.sample(time.Now())
+	log.Printf("udp-stats %squeue_age_valid=%t queue_age_us=%d queue_age_count=%d",prefix,valid,age.Microseconds(),count)
 }

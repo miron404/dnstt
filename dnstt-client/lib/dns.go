@@ -71,6 +71,7 @@ type DNSPacketConn struct {
 	pollWindow *pollWindow
 	peer       net.Addr
 	stats      *udpSessionStats
+	queueAge   *outgoingAge
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -92,6 +93,10 @@ func NewDNSPacketConnWithPolling(transport net.PacketConn, addr net.Addr, domain
 }
 
 func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, mode PollMode, stats bool) *DNSPacketConn {
+	return newDNSPacketConnWithQueueAge(transport, addr, domain, mode, stats, false)
+}
+
+func newDNSPacketConnWithQueueAge(transport net.PacketConn, addr net.Addr, domain dns.Name, mode PollMode, stats, trackAge bool) *DNSPacketConn {
 	// Generate a new random ClientID.
 	clientID := turbotunnel.NewClientID()
 	c := &DNSPacketConn{
@@ -102,6 +107,9 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		pollMode:        mode,
 		peer:            addr,
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0),
+	}
+	if trackAge {
+		c.queueAge = new(outgoingAge)
 	}
 	if stats {
 		c.stats = &udpSessionStats{started: time.Now()}
@@ -140,17 +148,35 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 // queue admission under the same lock used by the dequeue observer, so a
 // fast consumer cannot race ahead of the accepted-packet record.
 func (c *DNSPacketConn) WriteTo(p []byte, addr net.Addr) (int,error) {
-	if c.stats==nil {
+	age:=c.queueAge
+	// Only the managed client's single peer FIFO is age-tracked.
+	if age!=nil && addr==c.peer && len(p)>0 {
+		age.mu.Lock()
+		defer age.mu.Unlock()
+	} else {
+		age=nil
+	}
+	if c.stats==nil && age==nil {
 		return c.QueuePacketConn.WriteTo(p,addr)
 	}
-	s:=&c.stats.queueTiming
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var s *queueTimingStats
+	if c.stats!=nil {
+		s=&c.stats.queueTiming
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
 	now:=time.Now()
-	s.output(now,p)
+	if s!=nil {
+		s.output(now,p)
+	}
 	n,err,accepted:=c.QueuePacketConn.WriteToWithResult(p,addr)
 	if accepted {
-		s.enqueue(now,p)
+		if s!=nil {
+			s.enqueue(now,p)
+		}
+		if age!=nil {
+			age.enqueue(now)
+		}
 	}
 	return n,err
 }
@@ -514,6 +540,9 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		pollTimerExpired := timerFired && (!retryPending || retryWasTimer)
 		retryPending = false
 		if len(p) > 0 {
+			if c.queueAge!=nil {
+				c.queueAge.dequeue()
+			}
 			if c.stats!=nil {
 				c.stats.queueTiming.dequeue(time.Now(),p)
 			}
@@ -556,6 +585,9 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		default:
 		}
 		retry, err := c.send(transport, p, addr)
+		if len(p)>0 && c.queueAge!=nil {
+			c.queueAge.finish()
+		}
 		if retry > 0 {
 			// Don't hold the send loop waiting for an empty poll.
 			// KCP packets may use the next query opportunity instead.

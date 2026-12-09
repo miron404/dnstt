@@ -156,6 +156,7 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			var statsInterval time.Duration
 			kcpSendWindow := turbotunnel.QueueSize / 2
 			autoKCPWindow := false
+			delayKCPWindow := false
 			ackNoDelay := false
 
 			if arg, ok := local.Req.Args.Get("doh"); ok {
@@ -228,8 +229,9 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 					udpStats = true
 				}
 				if value, ok := local.Req.Args.Get("udp-kcp-window"); ok {
-					if value == "auto" {
+					if value == "auto" || value == "auto-delay" {
 						autoKCPWindow = true
+						delayKCPWindow = value == "auto-delay"
 						kcpSendWindow = initialAdaptiveWindow
 					} else {
 						kcpSendWindow, err = parseKCPSendWindow(value)
@@ -347,7 +349,7 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			}
 			log.Printf("effective MTU %d", mtu)
 
-			dnsConn := newDNSPacketConn(pconn, remoteAddr, domain, pollMode, udpStats)
+			dnsConn := newDNSPacketConnWithQueueAge(pconn, remoteAddr, domain, pollMode, udpStats, delayKCPWindow)
 			pconn = dnsConn
 			if udpStats {
 				defer dnsConn.logUDPStats()
