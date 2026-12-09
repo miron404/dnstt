@@ -72,6 +72,8 @@ type resolverObservation struct {
 	rateEpoch uint64
 	rateDeadline time.Time
 	windowDeadline time.Time
+	shadowEpoch uint64
+	shadowDeadline time.Time
 }
 
 type resolverPath struct {
@@ -97,6 +99,7 @@ type resolverPath struct {
 	windowWaits uint64
 	windowInflight int
 	windowReleased uint64
+	shadow shadowSummary
 }
 
 // resolverScheduler is feedback for path selection, not KCP retransmission
@@ -112,6 +115,7 @@ type resolverScheduler struct {
 	autoRate  []autoRateController
 	model []dnsPathModel
 	modelWake chan struct{} // coalesced reply notifications to the sender
+	shadow []shadowObserver // optional diagnostics only
 }
 
 func newResolverScheduler(n int) *resolverScheduler {
@@ -127,6 +131,9 @@ func newResolverScheduler(n int) *resolverScheduler {
 
 func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, usable bool) {
 	p := &s.paths[i]
+	if q.shadowEpoch != 0 {
+		s.shadow[i].observe(now, q.shadowEpoch, usable && now.Before(q.shadowDeadline))
+	}
 	p.inflight--
 	if !q.windowDeadline.IsZero() {
 		p.windowInflight--
@@ -186,6 +193,11 @@ func (s *resolverScheduler) expire(now time.Time) {
 			s.update(now, key.path, q, false)
 		} else {
 			changed := false
+			if q.shadowEpoch != 0 && !now.Before(q.shadowDeadline) {
+				s.shadow[key.path].observe(now, q.shadowEpoch, false)
+				q.shadowEpoch = 0
+				changed = true
+			}
 			if q.rateEpoch != 0 && !q.rateDeadline.IsZero() && !now.Before(q.rateDeadline) {
 				// Early pacing observation only: preserve the DNS record.
 				s.autoRate[key.path].observe(q.rateEpoch, false)
@@ -299,6 +311,13 @@ func (s *resolverScheduler) recordStart(now time.Time, i int, query resolverQuer
 			q.rateDeadline = autoFeedbackDeadline(now, &s.paths[i], poll)
 		}
 	}
+	if len(s.shadow) != 0 {
+		q.shadowEpoch = s.shadow[i].record(now, s.pacing[i].rate, q.rateEpoch == 0)
+		q.shadowDeadline = now.Add(resolverFeedbackTimeout)
+		if s.autoRate[i].delivery {
+			q.shadowDeadline = autoFeedbackDeadline(now, &s.paths[i], poll)
+		}
+	}
 	if len(s.model) != 0 && s.model[i].earlyRelease {
 		q.windowDeadline = autoFeedbackDeadline(now, &s.paths[i], poll)
 		s.paths[i].windowInflight++
@@ -359,6 +378,9 @@ func (s *resolverScheduler) copyPathsLocked() []resolverPath {
 				paths[i].windowInflight = paths[i].inflight
 			}
 		}
+	}
+	for i := range s.shadow {
+		paths[i].shadow = s.shadow[i].summary
 	}
 	return paths
 }

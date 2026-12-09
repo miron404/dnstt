@@ -71,6 +71,7 @@ func (c *DNSPacketConn) logUDPStats() {
 			log.Printf("udp-stats resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d data_reply_ewma=%s poll_reply_ewma=%s pacing_qps=%.1f rate_increases=%d rate_decreases=%d delivery_qps=%.2f dns_window=%d dns_window_waits=%d startup=%t dns_window_inflight=%d dns_window_released=%d",
 				i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight,
 				p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.pacingRate, p.rateIncreases, p.rateDecreases, p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup, p.windowInflight, p.windowReleased)
+			logShadow(i+1, p.shadow, "")
 		}
 	}
 }
@@ -111,6 +112,7 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 						log.Printf("udp-stats sample=1 session=%08x elapsed=%s resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d pacing_qps=%.1f data_reply_ewma=%s poll_reply_ewma=%s delivery_qps=%.2f dns_window=%d dns_window_waits=%d startup=%t dns_window_inflight=%d dns_window_released=%d",
 							conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight, p.pacingRate,
 							p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup, p.windowInflight, p.windowReleased)
+						logShadow(i+1, p.shadow, "sample=1 ")
 					}
 				}
 				last, previousQueries, previousReplies = now, queries, replies
@@ -118,4 +120,12 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 		}
 	}()
 	return func() { close(stop); <-done }
+}
+
+func logShadow(index int, s shadowSummary, prefix string) {
+	if s.sent == 0 {
+		return
+	}
+	log.Printf("udp-stats %sshadow_resolver_index=%d shadow_sent=%d shadow_legacy_epoch_zero=%d shadow_completed=%d shadow_failed=%d shadow_cohorts=%d shadow_delivery_qps=%.2f shadow_sample_rate=%.1f shadow_overflow=%d",
+		prefix, index, s.sent, s.legacyGap, s.completed, s.failed, s.cohorts, s.delivery, s.sampleRate, s.overflow)
 }

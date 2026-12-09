@@ -105,6 +105,9 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 	}
 	if stats {
 		c.stats = &udpSessionStats{started: time.Now()}
+		if multi, ok := transport.(*multiUDPConn); ok && multi.adaptive != nil {
+			multi.adaptive.enableShadow()
+		}
 	}
 	if mode == PollInFlight {
 		c.pollWindow = newPollWindow()
