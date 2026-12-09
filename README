@@ -780,3 +780,19 @@ scenarios use a single verified PT connection with three short responses
 interactive-phase measurements across six jobs. No-stats smoke coverage
 is included. The interactive test measures a local application round
 trip over DNSTT, not real HTTP/TLS or Tor exit latency.
+
+
+`udp-dns-window=bounded` is an independent opt-in admission experiment
+for paced UDP. It substitutes a recent minimum of successful data-query
+reply times (two rotating five-second buckets) for mixed reply EWMA.
+Window = clamp(ceil(1.5 * rate * base_seconds) + 4 +
+min(16, ceil(rate * 0.125)), 8, 256). The last term is a bounded
+heuristic allowance for delayed responses, not a measured server hold.
+No sample falls back to 500ms; idle samples expire on the next send.
+Data-bearing DNS replies can also be held, so the minimum is not a
+pure network RTT estimate. A small window can undershoot actual
+capacity on paths with persistent delay, and in-flight work is never
+cancelled when a window shrinks. The existing two-slot KCP reserve,
+rate policy, deadlines and early-release semantics remain unchanged.
+This is an admission window, not a universal hard outstanding limit.
+The bounded mode logs its base reply estimate separately.

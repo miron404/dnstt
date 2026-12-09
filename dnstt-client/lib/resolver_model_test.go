@@ -271,3 +271,44 @@ func TestIndependentDNSWindow(t *testing.T) {
 		t.Fatal("model window unavailable",err)
 	}
 }
+
+func TestBoundedDNSWindowResistsLatencyTail(t *testing.T) {
+	now:=time.Unix(100,0)
+	m:=dnsPathModel{boundedWindow:true}
+	m.observeRTT(now,80*time.Millisecond,false)
+	want:=m.window(128)
+	if want!=36 { t.Fatalf("window=%d",want) }
+	for i:=0;i<20;i++ {
+		m.observeRTT(now.Add(time.Duration(i+1)*100*time.Millisecond),time.Second,i%2==0)
+	}
+	if m.window(128)!=want || m.replyRTT<800*time.Millisecond {
+		t.Fatalf("tail inflated bounded window: %+v",m)
+	}
+	m.observeRTT(now.Add(6*time.Second),600*time.Millisecond,false)
+	if m.baseRTT.minimum()!=80*time.Millisecond { t.Fatal("previous bucket lost") }
+	m.baseRTT.advance(now.Add(10*time.Second))
+	if m.baseRTT.minimum()!=600*time.Millisecond { t.Fatal("old minimum did not expire") }
+	m.baseRTT.advance(now.Add(16*time.Second))
+	if m.baseRTT.minimum()!=0 || m.window(128)!=116 { t.Fatal("idle fallback wrong") }
+}
+
+func TestBoundedDNSWindowIndependentAdmission(t *testing.T) {
+	now:=time.Unix(100,0)
+	s:=newResolverScheduler(1)
+	s.configureModelPacing(now)
+	if err:=s.configureDNSWindow("bounded");err!=nil { t.Fatal(err) }
+	s.model[0].observeRTT(now,80*time.Millisecond,false)
+	limit:=s.model[0].window(32)
+	for i:=0;i<limit;i++ {
+		s.recordStart(now,0,resolverQueryKey{uint16(i),fmt.Sprint(i)},true,false)
+	}
+	if i,_,wait:=s.tryStart(now,resolverQueryKey{99,"blocked"},true,false); i!=-1 || wait<=0 {
+		t.Fatal("bounded window exceeded")
+	}
+	if s.pacing[0].rate!=32 || !s.autoRate[0].model { t.Fatal("window changed rate policy") }
+	s.finish(now.Add(80*time.Millisecond),0,resolverQueryKey{0,"0"},true)
+	if i,tracked,wait:=s.tryStart(now.Add(80*time.Millisecond),resolverQueryKey{100,"next"},true,false); i!=0 || !tracked || wait!=0 {
+		t.Fatal("slot not released")
+	}
+	if err:=s.configureDNSWindow("model");err!=nil || s.model[0].boundedWindow { t.Fatal("cannot restore model",err) }
+}

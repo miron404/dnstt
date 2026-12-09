@@ -138,6 +138,8 @@ type resolverPath struct {
 	deliveryQPS float64
 	startup bool
 	dnsWindow int
+	dnsBaseRTT time.Duration
+	dnsBoundedWindow bool
 	windowWaits uint64
 	windowInflight int
 	windowReleased uint64
@@ -440,6 +442,8 @@ func (s *resolverScheduler) copyPathsLocked() []resolverPath {
 		}
 		if len(s.model) != 0 {
 			paths[i].dnsWindow = s.model[i].window(s.pacing[i].rate)
+			paths[i].dnsBoundedWindow=s.model[i].boundedWindow
+			paths[i].dnsBaseRTT=s.model[i].baseRTT.minimum()
 			paths[i].windowWaits = s.model[i].waits
 			if !s.model[i].earlyRelease {
 				paths[i].windowInflight = paths[i].inflight

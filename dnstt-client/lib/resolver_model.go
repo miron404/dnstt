@@ -35,10 +35,15 @@ type dnsPathModel struct {
 	waits uint64
 	earlyRelease bool
 	fixedWindow int
+	boundedWindow bool
+	baseRTT replyRTTMin
 }
 
 func (m *dnsPathModel) observeRTT(now time.Time, rtt time.Duration, poll bool) {
 	rtt = max(rtt, time.Millisecond)
+	if m.boundedWindow && !poll {
+		m.baseRTT.observe(now,rtt)
+	}
 	if m.replyRTT == 0 {
 		m.replyRTT = rtt
 	} else {
@@ -52,6 +57,14 @@ func (m *dnsPathModel) observeRTT(now time.Time, rtt time.Duration, poll bool) {
 func (m *dnsPathModel) window(rate float64) int {
 	if m.fixedWindow != 0 {
 		return m.fixedWindow
+	}
+	if m.boundedWindow {
+		// Use a recent lower envelope of data-query latency and a
+		// bounded allowance for delayed responses. Neither is pure RTT.
+		rtt:=m.baseRTT.minimum()
+		if rtt==0 { rtt=resolverInitialLatency }
+		extra:=min(16,int(math.Ceil(rate*0.125)))
+		return max(dnsMinWindow,min(dnsMaxWindow,int(math.Ceil(1.5*rate*rtt.Seconds()))+4+extra))
 	}
 	rtt := m.replyRTT
 	if rtt == 0 {
@@ -102,10 +115,10 @@ func (s *resolverScheduler) configureRecoveryPacing(now time.Time) {
 // retain their rate policy and recovery settings.
 func (s *resolverScheduler) configureDNSWindow(spec string) error {
 	fixed := 0
-	if spec != "model" {
+	if spec != "model" && spec != "bounded" {
 		n, err := strconv.Atoi(spec)
 		if err != nil || n < dnsMinWindow || n > dnsMaxWindow {
-			return fmt.Errorf("udp-dns-window must be model or an integer between %d and %d", dnsMinWindow, dnsMaxWindow)
+			return fmt.Errorf("udp-dns-window must be model, bounded or an integer between %d and %d", dnsMinWindow, dnsMaxWindow)
 		}
 		fixed = n
 	}
@@ -120,6 +133,44 @@ func (s *resolverScheduler) configureDNSWindow(spec string) error {
 	}
 	for i := range s.model {
 		s.model[i].fixedWindow = fixed
+		s.model[i].boundedWindow = spec=="bounded"
 	}
 	return nil
+}
+
+// Two adjacent five-second buckets approximate a sliding minimum over
+// the last five to ten seconds. An old minimum is never reused after
+// both buckets expire. Called only under the scheduler lock.
+type replyRTTMin struct {
+	start time.Time
+	current,previous time.Duration
+}
+
+const replyRTTMinPeriod=5*time.Second
+
+func (m *replyRTTMin) advance(now time.Time) {
+	if m.start.IsZero() {
+		m.start=now
+		return
+	}
+	age:=now.Sub(m.start)
+	if age<replyRTTMinPeriod { return }
+	if age>=2*replyRTTMinPeriod {
+		m.previous=0
+	} else {
+		m.previous=m.current
+	}
+	m.current=0
+	m.start=m.start.Add(age/replyRTTMinPeriod*replyRTTMinPeriod)
+}
+
+func (m *replyRTTMin) observe(now time.Time,rtt time.Duration) {
+	m.advance(now)
+	if m.current==0 || rtt<m.current { m.current=rtt }
+}
+
+func (m *replyRTTMin) minimum() time.Duration {
+	if m.current==0 { return m.previous }
+	if m.previous==0 { return m.current }
+	return min(m.current,m.previous)
 }

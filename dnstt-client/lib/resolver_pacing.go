@@ -80,6 +80,9 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 	for i := range s.pacing {
 		b := &s.pacing[i]
 		b.refill(now)
+		if len(s.model)!=0 && s.model[i].boundedWindow {
+			s.model[i].baseRTT.advance(now)
+		}
 		if len(s.autoRate) != 0 {
 			s.autoRate[i].adjust(now, b)
 		}
