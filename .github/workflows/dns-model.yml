@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [download600, download80, echo-loss, download-fast, download-limited, download-fast-fixed, download-window-fast, download-window-slow]
+        scenario: [download600, download80, echo-loss, download-fast, download-limited, download-fast-fixed, download-window-fast, download-window-slow, warm-fast, warm-limited]
     steps:
       - uses: actions/checkout@v4
         with:

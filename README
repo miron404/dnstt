@@ -645,3 +645,11 @@ Requires paced UDP. Empty polls reserve two slots for KCP traffic.
 Existing profiles without this argument retain their original behavior.
 The download-window-fast/slow CI scenarios compare no DNS window, model,
 16 and 64 at two fixed rates, three seeded randomized blocks per scenario.
+
+
+The warm-fast and warm-limited scenarios download three byte-verified
+payloads on the same SOCKS/KCP connection: cold, immediately repeated,
+and after five seconds idle. They compare five profiles at 256/64 QPS
+respectively (three seeded randomized blocks). Phase durations exclude
+SOCKS handshake and deliberate idle; per-phase relay event deltas are not
+transaction cohorts and may include responses to previous-phase queries.

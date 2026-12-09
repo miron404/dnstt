@@ -40,6 +40,18 @@ class DownloadHandler(socketserver.BaseRequestHandler):
             pass
 
 
+class WarmDownloadHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            while True:
+                size = int.from_bytes(read_exact(self.request, 4), "big")
+                if not 0 < size <= 1024 * 1024:
+                    return
+                self.request.sendall(test_payload(size))
+        except (OSError, EOFError):
+            pass
+
+
 class EchoServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
@@ -438,6 +450,43 @@ def run_model_experiments(socks_address, pubkey, server_address, scenario):
         raise RuntimeError(f"DNS model experiments failed: {failures}")
 
 
+def run_warm_experiments(socks_address, pubkey, server_address, scenario):
+    rate = 256 if scenario == "warm-fast" else 64
+    size = 256*1024 if rate == 256 else 128*1024
+    payload = test_payload(size)
+    for trial in range(3):
+        profiles = ["unpaced", "auto-model", "auto-startup", "auto-recovery", f"fixed{rate}"]
+        random.Random(20261211 + trial).shuffle(profiles)
+        for profile in profiles:
+            label = f"{scenario}/{profile}/trial-{trial+1}"
+            with Relay(server_address, rate=rate, burst=8, delay=0.04) as a:
+                options = "udp-policy=adaptive;poll=warm;udp-kcp-window=64;udp-stats-interval=1s"
+                if profile.startswith("fixed"):
+                    options += f";udp-qps={profile[5:]}"
+                elif profile != "unpaced":
+                    options += f";udp-qps={profile}"
+                args = f"domain=t.example.com;pubkey={pubkey};udp={endpoint(a.address)};{options}"
+                started = time.monotonic()
+                # A single PT SOCKS connection for all three transfers.
+                with open_socks(socks_address, args) as sock:
+                    handshake = time.monotonic()-started
+                    for phase, pause in (("cold",0), ("warm",0), ("after-idle",5)):
+                        if pause:
+                            time.sleep(pause)
+                        before = (a.queries,a.replies,a.rate_drops)
+                        start = time.monotonic()
+                        sock.sendall(size.to_bytes(4,"big"))
+                        if read_exact(sock,size) != payload:
+                            raise AssertionError(f"{label}/{phase}: corrupted download")
+                        elapsed = time.monotonic()-start
+                        delta = tuple(x-y for x,y in zip((a.queries,a.replies,a.rate_drops),before))
+                        # Boundary deltas count relay events during a phase;
+                        # outstanding requests can cross phase boundaries.
+                        print(f"{label}: phase={phase} OK, handshake={handshake:.3f}s "
+                              f"transfer={elapsed:.3f}s queries={delta[0]} replies={delta[1]} "
+                              f"rate_drops={delta[2]} bytes={size}",flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=Path)
@@ -445,7 +494,7 @@ def main():
     parser.add_argument("--resolver-experiment", action="store_true")
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
     parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery"])
-    parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow"])
+    parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow", "warm-fast", "warm-limited"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -459,6 +508,8 @@ def main():
         )
         pubkey = public.read_text().strip()
         handler = DownloadHandler if args.window_scenario in ("download32", "download600") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow") else EchoHandler
+        if args.model_scenario in ("warm-fast", "warm-limited"):
+            handler = WarmDownloadHandler
         with EchoServer(("127.0.0.1", 0), handler) as echo:
             worker = threading.Thread(target=echo.serve_forever, daemon=True)
             worker.start()
@@ -487,7 +538,9 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        if args.model_scenario:
+                        if args.model_scenario in ("warm-fast", "warm-limited"):
+                            run_warm_experiments(socks_address, pubkey, server_address, args.model_scenario)
+                        elif args.model_scenario:
                             run_model_experiments(socks_address, pubkey, server_address, args.model_scenario)
                         elif args.window_scenario:
                             run_window_experiments(socks_address, pubkey, server_address, args.window_scenario)
