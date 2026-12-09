@@ -119,3 +119,33 @@ func TestPollScheduleInFlightUsesWarmBackoff(t *testing.T) {
 		}
 	}
 }
+
+func TestACKAwareOnlySuppressesPureACKWithFreshQuery(t *testing.T) {
+	now:=time.Unix(100,0)
+	w:=newPollWindow()
+	q:=resolverQueryKey{1,"a"}
+	if w.suppressACKPoll(now,kcpClassAck) { t.Fatal("suppressed last query") }
+	w.start(now,q)
+	for _,class:=range []kcpPacketClass{kcpClassPush,kcpClassAck|kcpClassPush,kcpClassControl,kcpClassInvalid,kcpClassAck|kcpClassInvalid,0} {
+		if w.suppressACKPoll(now,class) { t.Fatalf("suppressed class %v",class) }
+	}
+	if !w.suppressACKPoll(now,kcpClassAck) { t.Fatal("fresh ACK suppression missing") }
+	if w.suppressACKPoll(now.Add(pollFreshness),kcpClassAck) { t.Fatal("expired query suppressed ACK poll") }
+	w.start(now.Add(time.Second),q)
+	w.finish(q)
+	if w.suppressACKPoll(now.Add(time.Second),kcpClassAck) { t.Fatal("completed query suppressed ACK poll") }
+}
+
+func TestACKAwareClassifiesWithoutStats(t *testing.T) {
+	ack:=testKCPSegment(kcpCmdAck,1,nil)
+	push:=testKCPSegment(kcpCmdPush,2,[]byte{1})
+	if classifyKCPPacket(ack)!=kcpClassAck || classifyKCPPacket(append(append([]byte(nil),ack...),push...))!=kcpClassAck|kcpClassPush || classifyKCPPacket(append(ack,1))!=kcpClassInvalid {
+		t.Fatal("incorrect KCP classification")
+	}
+	now:=time.Unix(100,0)
+	a,b:=newPollSchedule(PollACKAware,now),newPollSchedule(PollWarm,now)
+	for i:=0;i<20;i++ {
+		now=now.Add(a.delay)
+		if a.next(now,true)!=b.next(now,true) { t.Fatal("changed warm timer") }
+	}
+}

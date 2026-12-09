@@ -117,7 +117,7 @@ func newDNSPacketConnWithQueueAge(transport net.PacketConn, addr net.Addr, domai
 			multi.adaptive.enableShadow()
 		}
 	}
-	if mode == PollInFlight {
+	if mode == PollInFlight || mode == PollACKAware {
 		c.pollWindow = newPollWindow()
 	}
 	c.workers.Add(2)
@@ -329,6 +329,8 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 				c.stats.kcpReceivedBytes.Add(uint64(len(p)))
 				replyClass |= c.stats.kcpReceiveWire.observe(p)
 				c.stats.ackTiming.received(time.Now(), p)
+			} else if c.pollMode==PollACKAware {
+				replyClass |= classifyKCPPacket(p)
 			}
 			c.QueuePacketConn.QueueIncoming(p, addr)
 		}
@@ -344,6 +346,10 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			}
 		}
 		if anyPacket {
+			if c.pollMode==PollACKAware && c.pollWindow.suppressACKPoll(time.Now(),replyClass) {
+				if c.stats!=nil { c.stats.ackPollSuppressed.Add(1) }
+				continue
+			}
 			select {
 			case c.pollChan <- struct{}{}:
 			default:
@@ -554,7 +560,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			}
 		}
 
-		if pollTimerExpired && c.pollWindow != nil {
+		if pollTimerExpired && c.pollMode == PollInFlight && c.pollWindow != nil {
 			if delay := c.pollWindow.deferFor(time.Now()); delay > 0 {
 				// Don't back off or create a new empty query yet: a fresh
 				// outstanding request may already carry the downstream data.

@@ -757,3 +757,17 @@ real server replies. They compare unpaced, model, model+auto-delay and
 probe+auto-delay in three randomized blocks. This is not a recursive DNS
 implementation or a reconstruction of any particular public resolver.
 No phone report, bridge address or actual resolver information is included.
+
+
+`poll=ack-aware` is an opt-in reactive polling experiment. It retains
+warm timer behavior and skips a reactive poll only if the entire decoded
+KCP response is ACK-only and another tracked DNS query is less than one
+second old. No KCP ACK or data packets are suppressed; PUSH, mixed,
+control and invalid datagrams retain their usual reactive poll trigger.
+The existing bounded poll tracker is used independently of stats.
+A lost outstanding query stops qualifying after one second; the normal
+timer is never deferred by this mode. This is not a guarantee of
+immediate downstream availability, and the extra tracking may cost CPU.
+`ack_poll_suppressed` counts skipped opportunities, not saved DNS
+queries (some opportunities would otherwise have been displaced by data).
+No default changes.

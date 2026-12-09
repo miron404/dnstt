@@ -15,6 +15,7 @@ const (
 	PollWarm       PollMode = "warm"
 	PollResponsive PollMode = "responsive"
 	PollInFlight   PollMode = "inflight"
+	PollACKAware PollMode = "ack-aware"
 
 	warmPollDelay = time.Second
 	warmPeriod    = 10 * time.Second
@@ -22,10 +23,10 @@ const (
 
 func ParsePollMode(value string) (PollMode, error) {
 	switch mode := PollMode(value); mode {
-	case PollLegacy, PollWarm, PollResponsive, PollInFlight:
+	case PollLegacy, PollWarm, PollResponsive, PollInFlight, PollACKAware:
 		return mode, nil
 	default:
-		return PollLegacy, fmt.Errorf("unknown polling profile %q (use legacy, warm, responsive or inflight)", value)
+		return PollLegacy, fmt.Errorf("unknown polling profile %q (use legacy, warm, responsive, inflight or ack-aware)", value)
 	}
 }
 
@@ -48,7 +49,7 @@ func (s *pollSchedule) next(now time.Time, timerExpired bool) time.Duration {
 		return s.delay
 	}
 	limit := maxPollDelay
-	if s.mode == PollResponsive || ((s.mode == PollWarm || s.mode == PollInFlight) && now.Sub(s.lastActivity) < warmPeriod) {
+	if s.mode == PollResponsive || ((s.mode == PollWarm || s.mode == PollInFlight || s.mode == PollACKAware) && now.Sub(s.lastActivity) < warmPeriod) {
 		limit = warmPollDelay
 	}
 	s.delay = min(time.Duration(float64(s.delay)*pollDelayMultiplier), limit)
@@ -116,4 +117,26 @@ func (w *pollWindow) deferFor(now time.Time) time.Duration {
 		remaining = max(remaining, pollFreshness-now.Sub(sent))
 	}
 	return min(remaining, pollRecheck)
+}
+
+// Pure ACK replies can already be followed by KCP data sends, and a
+// fresh outstanding DNS query is another opportunity to receive data.
+// Retain reactive polling for PUSH, mixed, control and unknown packets.
+// This is a conservative suppression experiment, not a receive window.
+func (w *pollWindow) suppressACKPoll(now time.Time, class kcpPacketClass) bool {
+	return class==kcpClassAck && w.deferFor(now)>0
+}
+
+func classifyKCPPacket(p []byte) kcpPacketClass {
+	var class kcpPacketClass
+	if !walkKCPSegments(p,func(cmd byte,conv,seq,length uint32) {
+		switch cmd {
+		case kcpCmdPush: class|=kcpClassPush
+		case kcpCmdAck: class|=kcpClassAck
+		default: class|=kcpClassControl
+		}
+	}) {
+		return kcpClassInvalid
+	}
+	return class
 }
