@@ -23,7 +23,7 @@ func TestContinuousCohortsAndStaleGeneration(t *testing.T) {
 	if b.rate!=32 || c.summary.sent!=64 || c.summary.completed!=63 {
 		t.Fatalf("premature decision or sampling gap: %+v",c.summary)
 	}
-	c.observe(now.Add(2100*time.Millisecond),1,true)
+	c.observe(now.Add(2100*time.Millisecond),1,false)
 	c.adjust(now.Add(2100*time.Millisecond),&b)
 	if b.rate!=40 || c.summary.stale!=1 || c.summary.cohorts!=2 {
 		t.Fatalf("old generation changed rate twice: rate=%v summary=%+v",b.rate,c.summary)
