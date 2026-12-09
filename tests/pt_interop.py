@@ -321,13 +321,13 @@ def run_auto_pacing_experiments(socks_address, pubkey, server_address, scenario)
     a, b = scenarios[scenario]
     failures = []
     for trial in range(2):
-        policies = ["adaptive", "fixed32", "auto", "auto-delivery", "auto-model", "auto-startup"] if trial == 0 else ["auto-startup", "auto-model", "auto-delivery", "auto", "fixed32", "adaptive"]
+        policies = ["adaptive", "fixed32", "auto", "auto-delivery", "auto-model", "auto-startup", "auto-recovery"] if trial == 0 else ["auto-recovery", "auto-startup", "auto-model", "auto-delivery", "auto", "fixed32", "adaptive"]
         for policy in policies:
             label = f"{scenario}/{policy}/trial-{trial+1}"
             options = "udp-policy=adaptive;poll=warm;udp-stats=1"
             if policy == "fixed32":
                 options += ";udp-qps=32"
-            elif policy in ("auto", "auto-delivery", "auto-model", "auto-startup"):
+            elif policy in ("auto", "auto-delivery", "auto-model", "auto-startup", "auto-recovery"):
                 options += f";udp-qps={policy}"
             try:
                 run_case(socks_address, pubkey, server_address, label, options,
@@ -385,13 +385,15 @@ def run_model_experiments(socks_address, pubkey, server_address, scenario):
     scenarios = {
         "download600": ({"rate": 128, "burst": 8, "delay": 0.30}, True, 128*1024),
         "download80": ({"rate": 64, "burst": 8, "delay": 0.04}, True, 128*1024),
+        "download-fast": ({"rate": 256, "burst": 8, "delay": 0.04}, True, 256*1024),
+        "download-limited": ({"rate": 25, "burst": 8, "delay": 0.04}, True, 32*1024),
         "echo-loss": ({"rate": 64, "burst": 8, "delay": 0.04,
                        "reply_delay": 0.26, "drop_every": 19}, False, 32*1024),
     }
     relay, download, size = scenarios[scenario]
     failures = []
     for trial in range(2):
-        profiles = ["unpaced", "auto-delivery", "auto-model", "auto-startup"]
+        profiles = ["unpaced", "auto-delivery", "auto-model", "auto-startup", "auto-recovery"]
         if trial:
             profiles.reverse()
         for profile in profiles:
@@ -416,7 +418,7 @@ def main():
     parser.add_argument("--resolver-experiment", action="store_true")
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
     parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery"])
-    parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss"])
+    parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited"])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -429,7 +431,7 @@ def main():
             check=True, timeout=10,
         )
         pubkey = public.read_text().strip()
-        handler = DownloadHandler if args.window_scenario in ("download32", "download600") or args.model_scenario in ("download600", "download80") else EchoHandler
+        handler = DownloadHandler if args.window_scenario in ("download32", "download600") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited") else EchoHandler
         with EchoServer(("127.0.0.1", 0), handler) as echo:
             worker = threading.Thread(target=echo.serve_forever, daemon=True)
             worker.start()

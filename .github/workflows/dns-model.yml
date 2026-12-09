@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'dnstt-client/lib/resolver_model.go'
+      - 'dnstt-client/lib/resolver_auto_rate.go'
       - 'dnstt-client/lib/resolver_model_test.go'
       - 'dnstt-client/lib/resolver_pacing.go'
       - 'dnstt-client/lib/resolver_scheduler.go'
@@ -19,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [download600, download80, echo-loss]
+        scenario: [download600, download80, echo-loss, download-fast, download-limited]
     steps:
       - uses: actions/checkout@v4
         with:
