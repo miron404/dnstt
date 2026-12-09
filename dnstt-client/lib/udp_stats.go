@@ -68,9 +68,9 @@ func (c *DNSPacketConn) logUDPStats() {
 			log.Printf("udp-stats paced_waits=%d paced_wait_total=%s paced_wait_max=%s", multi.pacedWaits.Load(), time.Duration(multi.pacedWaitNanos.Load()).Round(time.Millisecond), time.Duration(multi.pacedMaxWaitNanos.Load()).Round(time.Millisecond))
 		}
 		for i, p := range multi.adaptive.snapshot(time.Now()) {
-			log.Printf("udp-stats resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d data_reply_ewma=%s poll_reply_ewma=%s pacing_qps=%.1f rate_increases=%d rate_decreases=%d delivery_qps=%.2f dns_window=%d dns_window_waits=%d startup=%t",
+			log.Printf("udp-stats resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d data_reply_ewma=%s poll_reply_ewma=%s pacing_qps=%.1f rate_increases=%d rate_decreases=%d delivery_qps=%.2f dns_window=%d dns_window_waits=%d startup=%t dns_window_inflight=%d dns_window_released=%d",
 				i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight,
-				p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.pacingRate, p.rateIncreases, p.rateDecreases, p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup)
+				p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.pacingRate, p.rateIncreases, p.rateDecreases, p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup, p.windowInflight, p.windowReleased)
 		}
 	}
 }
@@ -108,9 +108,9 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 					in, out, depth, peak, s.kcpWindow.Load(), conn.GetSRTT(), conn.GetRTO(), s.kcpWire.push.Load(), s.kcpWire.repeated.Load(), s.kcpWire.ack.Load(), s.kcpWire.ackOnly.Load())
 				if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 					for i, p := range multi.adaptive.peekPaths() {
-						log.Printf("udp-stats sample=1 session=%08x elapsed=%s resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d pacing_qps=%.1f data_reply_ewma=%s poll_reply_ewma=%s delivery_qps=%.2f dns_window=%d dns_window_waits=%d startup=%t",
+						log.Printf("udp-stats sample=1 session=%08x elapsed=%s resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d pacing_qps=%.1f data_reply_ewma=%s poll_reply_ewma=%s delivery_qps=%.2f dns_window=%d dns_window_waits=%d startup=%t dns_window_inflight=%d dns_window_released=%d",
 							conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight, p.pacingRate,
-							p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup)
+							p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup, p.windowInflight, p.windowReleased)
 					}
 				}
 				last, previousQueries, previousReplies = now, queries, replies

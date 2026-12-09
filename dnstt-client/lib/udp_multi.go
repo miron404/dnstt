@@ -103,6 +103,10 @@ func newPacedUDPConn(spec, rateSpec string) (*multiUDPConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if rateSpec == "auto-recovery" {
+		c.adaptive.configureRecoveryPacing(time.Now())
+		return c, nil
+	}
 	if rateSpec == "auto-startup" {
 		c.adaptive.configureStartupPacing(time.Now())
 		return c, nil

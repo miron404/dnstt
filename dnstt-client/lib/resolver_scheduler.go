@@ -71,6 +71,7 @@ type resolverObservation struct {
 	poll bool
 	rateEpoch uint64
 	rateDeadline time.Time
+	windowDeadline time.Time
 }
 
 type resolverPath struct {
@@ -94,6 +95,8 @@ type resolverPath struct {
 	startup bool
 	dnsWindow int
 	windowWaits uint64
+	windowInflight int
+	windowReleased uint64
 }
 
 // resolverScheduler is feedback for path selection, not KCP retransmission
@@ -125,6 +128,9 @@ func newResolverScheduler(n int) *resolverScheduler {
 func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, usable bool) {
 	p := &s.paths[i]
 	p.inflight--
+	if !q.windowDeadline.IsZero() {
+		p.windowInflight--
+	}
 	if len(s.autoRate) != 0 {
 		ok := usable && (q.rateDeadline.IsZero() || now.Before(q.rateDeadline))
 		if len(s.model) != 0 && ok && q.rateEpoch != 0 && q.rateEpoch == s.autoRate[i].epoch {
@@ -178,12 +184,25 @@ func (s *resolverScheduler) expire(now time.Time) {
 			delete(s.pending, key)
 			s.paths[key.path].timeouts++
 			s.update(now, key.path, q, false)
-		} else if q.rateEpoch != 0 && !q.rateDeadline.IsZero() && !now.Before(q.rateDeadline) {
-			// This is an early pacing observation only. Retain the DNS
-			// transaction for ordinary feedback and late reply handling.
-			s.autoRate[key.path].observe(q.rateEpoch, false)
-			q.rateEpoch = 0
-			s.pending[key] = q
+		} else {
+			changed := false
+			if q.rateEpoch != 0 && !q.rateDeadline.IsZero() && !now.Before(q.rateDeadline) {
+				// Early pacing observation only: preserve the DNS record.
+				s.autoRate[key.path].observe(q.rateEpoch, false)
+				q.rateEpoch = 0
+				changed = true
+			}
+			if !q.windowDeadline.IsZero() && !now.Before(q.windowDeadline) {
+				// Release admission credit, not the transaction itself.
+				// A later reply still reaches KCP and path feedback.
+				s.paths[key.path].windowInflight--
+				s.paths[key.path].windowReleased++
+				q.windowDeadline = time.Time{}
+				changed = true
+			}
+			if changed {
+				s.pending[key] = q
+			}
 		}
 	}
 }
@@ -280,6 +299,10 @@ func (s *resolverScheduler) recordStart(now time.Time, i int, query resolverQuer
 			q.rateDeadline = autoFeedbackDeadline(now, &s.paths[i], poll)
 		}
 	}
+	if len(s.model) != 0 && s.model[i].earlyRelease {
+		q.windowDeadline = autoFeedbackDeadline(now, &s.paths[i], poll)
+		s.paths[i].windowInflight++
+	}
 	s.pending[key] = q
 	s.paths[i].inflight++
 	return i, true
@@ -332,6 +355,9 @@ func (s *resolverScheduler) copyPathsLocked() []resolverPath {
 		if len(s.model) != 0 {
 			paths[i].dnsWindow = s.model[i].window(s.pacing[i].rate)
 			paths[i].windowWaits = s.model[i].waits
+			if !s.model[i].earlyRelease {
+				paths[i].windowInflight = paths[i].inflight
+			}
 		}
 	}
 	return paths

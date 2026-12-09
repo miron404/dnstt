@@ -92,10 +92,16 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 		if s.pacing[i].tokens < 1 {
 			return false
 		}
-		if len(s.model) != 0 && !s.model[i].allows(s.pacing[i].rate, s.paths[i].inflight, poll) {
-			s.model[i].waits++
-			windowBlocked = true
-			return false
+		if len(s.model) != 0 {
+			inflight := s.paths[i].inflight
+			if s.model[i].earlyRelease {
+				inflight = s.paths[i].windowInflight
+			}
+			if !s.model[i].allows(s.pacing[i].rate, inflight, poll) {
+				s.model[i].waits++
+				windowBlocked = true
+				return false
+			}
 		}
 		return true
 	})

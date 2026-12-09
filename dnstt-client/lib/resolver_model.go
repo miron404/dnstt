@@ -31,6 +31,7 @@ type dnsPathModel struct {
 	minDataRTT time.Duration
 	minDataStamp time.Time
 	waits uint64
+	earlyRelease bool
 }
 
 func (m *dnsPathModel) observeRTT(now time.Time, rtt time.Duration, poll bool) {
@@ -78,5 +79,14 @@ func (s *resolverScheduler) configureStartupPacing(now time.Time) {
 	defer s.mu.Unlock()
 	for i := range s.autoRate {
 		s.autoRate[i].startup = true
+	}
+}
+
+func (s *resolverScheduler) configureRecoveryPacing(now time.Time) {
+	s.configureModelPacing(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.model {
+		s.model[i].earlyRelease = true
 	}
 }

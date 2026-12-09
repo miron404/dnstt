@@ -143,6 +143,14 @@ well-utilized samples (up to 128 QPS in startup). Any failed transaction
 in an evaluated cohort ends startup; sparse traffic does not increase
 the rate. After startup, it follows auto-model.
 
+`udp-qps=auto-recovery` uses ordinary auto-model pacing but releases
+DNS admission credit at the early pacing feedback deadline (1.5–3 s)
+for every tracked query, while keeping the original transaction until
+reply or the normal 3 s timeout. Late usable replies still reach KCP.
+The window counts active admission reservations, not all DNS queries
+that could still return. This is an experimental tradeoff: recovery can
+be faster, but a long server hold may release credit prematurely.
+
 ## Optional UDP session diagnostics
 
 Add `udp-stats=1` to a bridge's PT arguments to log a session summary

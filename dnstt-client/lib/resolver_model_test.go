@@ -186,3 +186,55 @@ func TestModelStartupCap(t *testing.T) {
 		t.Fatalf("startup cap rate=%v active=%v",b.rate,a.startup)
 	}
 }
+
+func TestModelEarlyReleasePreservesLateReply(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := newResolverScheduler(1)
+	s.configureRecoveryPacing(now)
+	s.paths[0].latency = 80*time.Millisecond
+	q := resolverQueryKey{1, "late"}
+	s.recordStart(now, 0, q, true, false)
+	if s.paths[0].windowInflight != 1 {
+		t.Fatal("missing admission reservation")
+	}
+	s.expire(now.Add(1500*time.Millisecond))
+	if len(s.pending) != 1 || s.paths[0].inflight != 1 || s.paths[0].windowInflight != 0 || s.paths[0].windowReleased != 1 || s.paths[0].timeouts != 0 {
+		t.Fatalf("early release affected DNS feedback: %+v",s.paths[0])
+	}
+	s.finish(now.Add(1600*time.Millisecond),0,q,true)
+	if len(s.pending) != 0 || s.paths[0].inflight != 0 || s.paths[0].windowInflight != 0 || s.paths[0].matchedOK != 1 {
+		t.Fatalf("late reply double released or was discarded: %+v",s.paths[0])
+	}
+}
+
+func TestModelEarlyReleaseNoDoubleExpiry(t *testing.T) {
+	now := time.Unix(100,0)
+	s := newResolverScheduler(1)
+	s.configureRecoveryPacing(now)
+	s.paths[0].latency = 80*time.Millisecond
+	s.recordStart(now,0,resolverQueryKey{1,"lost"},true,false)
+	s.expire(now.Add(1500*time.Millisecond))
+	s.expire(now.Add(3*time.Second))
+	p := s.paths[0]
+	if p.inflight != 0 || p.windowInflight != 0 || p.windowReleased != 1 || p.timeouts != 1 || len(s.pending)!=0 {
+		t.Fatalf("incorrect final expiry %+v",p)
+	}
+}
+
+func TestModelEarlyReleaseOutsideCohort(t *testing.T) {
+	now := time.Unix(100,0)
+	s := newResolverScheduler(1)
+	s.configureRecoveryPacing(now)
+	s.paths[0].latency = 80*time.Millisecond
+	s.recordStart(now,0,resolverQueryKey{1,"first"},true,false)
+	q:=resolverQueryKey{2,"outside"}
+	s.recordStart(now.Add(1100*time.Millisecond),0,q,true,false)
+	o:=s.pending[resolverPendingKey{0,q}]
+	if o.rateEpoch!=0 || o.windowDeadline.IsZero() {
+		t.Fatal("admission deadline depends on cohort membership")
+	}
+	s.expire(now.Add(2600*time.Millisecond))
+	if s.paths[0].windowInflight!=0 || len(s.pending)!=2 {
+		t.Fatalf("outside-cohort credit not released: %+v",s.paths[0])
+	}
+}
