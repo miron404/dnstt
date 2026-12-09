@@ -706,3 +706,12 @@ includes earlier locally discarded attempts. It does not instrument the
 KCP internal postprocessing channel, or prove that a segment was generated
 before first send. History is bounded and counts evictions. No packet
 contents are logged. No queue admission or ordering policy is changed.
+
+
+The joint-* KCP window experiments compare auto-model and auto-probe
+at send window 64, 16 and auto, with three seeded randomized blocks.
+They cover bidirectional transfers on low/high QPS and high RTT, and
+a downstream-only transfer at 256 QPS. Original server settings remain
+unchanged. Queue timing is required for every trial. This distinguishes
+the benefit of adapting KCP admission from the benefit of DNS pacing
+probes, rather than attributing both to a single combined profile.

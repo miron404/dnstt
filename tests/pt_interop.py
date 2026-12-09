@@ -352,7 +352,30 @@ def run_auto_pacing_experiments(socks_address, pubkey, server_address, scenario)
         raise RuntimeError(f"auto pacing experiments failed: {failures}")
 
 
+def run_joint_window_experiments(socks_address, pubkey, server_address, scenario):
+    scenarios = {
+        "joint-echo128": (128, 0.04, False, 32*1024),
+        "joint-echo32": (32, 0.04, False, 16*1024),
+        "joint-rtt600": (128, 0.30, False, 16*1024),
+        "joint-download": (256, 0.04, True, 256*1024),
+    }
+    rate, delay, download, size = scenarios[scenario]
+    relay = {"rate": rate, "burst": 8, "delay": delay}
+    for trial in range(3):
+        candidates = [(profile, window) for profile in ("auto-model", "auto-probe")
+                      for window in (64, 16, "auto")]
+        random.Random(20261215+trial).shuffle(candidates)
+        for profile, window in candidates:
+            label = f"{scenario}/{profile}-window-{window}/trial-{trial+1}"
+            options = (f"udp-policy=adaptive;poll=warm;udp-qps={profile};"
+                       f"udp-kcp-window={window};udp-stats-interval=1s")
+            run_case(socks_address, pubkey, server_address, label, options,
+                     False, relay, size=size, single=True, download=download)
+
+
 def run_window_experiments(socks_address, pubkey, server_address, scenario):
+    if scenario.startswith("joint-"):
+        return run_joint_window_experiments(socks_address, pubkey, server_address, scenario)
     scenarios = {
         "echo32": (32, 0.04, 0.04, 0, False),
         "echo128": (128, 0.04, 0.04, 0, False),
@@ -516,7 +539,7 @@ def main():
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--resolver-experiment", action="store_true")
     parser.add_argument("--auto-pacing-scenario", choices=["asymmetric", "rate-change", "isolated-loss"])
-    parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery"])
+    parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery", "joint-echo128", "joint-echo32", "joint-rtt600", "joint-download"])
     parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow", "warm-fast", "warm-limited"])
     parser.add_argument("--ack-scenario", choices=["fast", "limited", "high-rtt", "echo-loss"])
     args = parser.parse_args()
@@ -531,7 +554,7 @@ def main():
             check=True, timeout=10,
         )
         pubkey = public.read_text().strip()
-        handler = DownloadHandler if args.window_scenario in ("download32", "download600") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow") else EchoHandler
+        handler = DownloadHandler if args.window_scenario in ("download32", "download600", "joint-download") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow") else EchoHandler
         if args.ack_scenario and args.ack_scenario != "echo-loss":
             handler = DownloadHandler
         if args.model_scenario in ("warm-fast", "warm-limited"):
@@ -602,6 +625,10 @@ def main():
                         timing = [line for line in summaries if " udp-stats ack_timing_samples=" in line]
                         if len(timing) != 18 or any("ack_timing_samples=0 " in line for line in timing):
                             raise RuntimeError(f"missing ACK timing summaries: {len(timing)}")
+                    if args.window_scenario and args.window_scenario.startswith("joint-"):
+                        timing = [line for line in summaries if " udp-stats queue_timing_samples=" in line]
+                        if len(timing) != 18 or any("queue_timing_samples=0 " in line or "queue_timing_unmatched=0 " not in line or "queue_timing_overflow=0 " not in line for line in timing):
+                            raise RuntimeError(f"incomplete joint queue timing summaries: {len(timing)}")
                     for line in summaries:
                         print(line, flush=True)
             finally:
