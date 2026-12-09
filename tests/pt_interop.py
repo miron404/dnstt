@@ -363,7 +363,7 @@ def run_joint_window_experiments(socks_address, pubkey, server_address, scenario
     relay = {"rate": rate, "burst": 8, "delay": delay}
     for trial in range(3):
         candidates = [(profile, window) for profile in ("auto-model", "auto-probe")
-                      for window in (64, 16, "auto")]
+                      for window in (64, 16, "auto", "auto-delay")]
         random.Random(20261215+trial).shuffle(candidates)
         for profile, window in candidates:
             label = f"{scenario}/{profile}-window-{window}/trial-{trial+1}"
@@ -607,6 +607,7 @@ def main():
                             run_case(socks_address, pubkey, server_address, "model-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto-model;udp-stats=1", False, size=4*1024)
                             run_case(socks_address, pubkey, server_address, "continuous-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto-continuous;udp-stats=1", False, size=4*1024)
                             run_case(socks_address, pubkey, server_address, "probe-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto-probe;udp-stats=1", False, size=16*1024)
+                            run_case(socks_address, pubkey, server_address, "delay-window-no-stats", "udp-policy=adaptive;poll=warm;udp-qps=auto-probe;udp-kcp-window=auto-delay", False, size=16*1024, single=True)
                     stats = (root / "client-state" / "stderr.log").read_text()
                     # Only print the new aggregate diagnostic lines, not the
                     # PT's other logs (which may contain bridge arguments).
@@ -627,8 +628,11 @@ def main():
                             raise RuntimeError(f"missing ACK timing summaries: {len(timing)}")
                     if args.window_scenario and args.window_scenario.startswith("joint-"):
                         timing = [line for line in summaries if " udp-stats queue_timing_samples=" in line]
-                        if len(timing) != 18 or any("queue_timing_samples=0 " in line or "queue_timing_unmatched=0 " not in line or "queue_timing_overflow=0 " not in line for line in timing):
+                        if len(timing) != 24 or any("queue_timing_samples=0 " in line or "queue_timing_unmatched=0 " not in line or "queue_timing_overflow=0 " not in line for line in timing):
                             raise RuntimeError(f"incomplete joint queue timing summaries: {len(timing)}")
+                        age = [line for line in summaries if " udp-stats queue_age_valid=" in line]
+                        if len(age) != 6 or any("queue_age_valid=false" in line for line in summaries):
+                            raise RuntimeError(f"invalid age tracking: {len(age)} final summaries")
                     for line in summaries:
                         print(line, flush=True)
             finally:

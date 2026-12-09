@@ -732,3 +732,8 @@ On tracking mismatch/overflow it falls back to depth control. The
 100ms update period also differs from the original 250ms auto profile,
 so an observed difference cannot be attributed solely to the age metric.
 No defaults or server settings change.
+
+The joint-* matrix now includes auto-delay alongside 64, 16 and auto
+(96 total transfers), and asserts valid queue-age tracking for every
+auto-delay session. Baseline interoperability additionally exercises
+auto-delay with diagnostics disabled.

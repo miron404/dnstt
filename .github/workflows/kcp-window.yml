@@ -5,6 +5,8 @@ on:
     paths:
       - 'dnstt-client/lib/kcp_window_test.go'
       - 'dnstt-client/lib/kcp_adaptive_window.go'
+      - 'dnstt-client/lib/kcp_queue_age.go'
+      - 'dnstt-client/lib/kcp_queue_age_test.go'
       - 'dnstt-client/lib/resolver_scheduler.go'
       - 'dnstt-client/lib/udp_stats.go'
       - 'turbotunnel/kcp.go'
