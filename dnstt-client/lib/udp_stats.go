@@ -27,6 +27,7 @@ type udpSessionStats struct {
 	pacedPollDeferrals atomic.Uint64
 	kcpWire kcpWireStats
 	kcpReceiveWire kcpWireStats
+	ackTiming ackTimingStats
 	decodedTXTBytes atomic.Uint64
 	replyClasses [6]atomic.Uint64
 	kcpWindow atomic.Int32
@@ -67,6 +68,7 @@ func (c *DNSPacketConn) logUDPStats() {
 	log.Printf("udp-stats kcp_push_segments=%d kcp_repeated_push=%d kcp_ack_segments=%d kcp_ack_only_queries=%d kcp_wire_parse_errors=%d",
 		s.kcpWire.push.Load(), s.kcpWire.repeated.Load(), s.kcpWire.ack.Load(), s.kcpWire.ackOnly.Load(), s.kcpWire.invalid.Load())
 	s.logReplyComposition("")
+	s.logACKTiming("")
 	log.Printf("udp-stats kcp_send_window=%d kcp_window_increases=%d kcp_window_decreases=%d", s.kcpWindow.Load(), s.kcpWindowIncreases.Load(), s.kcpWindowDecreases.Load())
 	if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 		if multi.isPaced() {
@@ -123,7 +125,9 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 						logContinuous(i+1, p.continuous, prefix)
 					}
 				}
-				s.logReplyComposition(fmt.Sprintf("sample=1 session=%08x elapsed=%s ",conn.GetConv(),now.Sub(s.started).Round(time.Millisecond)))
+				prefix := fmt.Sprintf("sample=1 session=%08x elapsed=%s ",conn.GetConv(),now.Sub(s.started).Round(time.Millisecond))
+				s.logReplyComposition(prefix)
+				s.logACKTiming(prefix)
 				last, previousQueries, previousReplies = now, queries, replies
 			}
 		}
@@ -170,4 +174,10 @@ func logContinuous(index int, s continuousSummary, prefix string) {
 	}
 	log.Printf("udp-stats %scontinuous_resolver_index=%d continuous_sent=%d continuous_completed=%d continuous_failed=%d continuous_cohorts=%d continuous_stale=%d continuous_overflow=%d continuous_delivery_qps=%.2f probe_sent=%d probe_accepted=%d probe_rejected=%d",
 		prefix,index,s.sent,s.completed,s.failed,s.cohorts,s.stale,s.overflow,s.delivery,s.probeSent,s.probeAccepted,s.probeRejected)
+}
+
+func (s *udpSessionStats) logACKTiming(prefix string) {
+	a:=s.ackTiming.snapshot()
+	log.Printf("udp-stats %sack_timing_samples=%d ack_timing_unmatched=%d ack_timing_repeat=%d ack_timing_total_us=%d ack_timing_max_us=%d ack_timing_over_50ms=%d ack_timing_over_200ms=%d",
+		prefix,a.samples,a.unmatched,a.repeat,a.total.Microseconds(),a.max.Microseconds(),a.over50,a.over200)
 }

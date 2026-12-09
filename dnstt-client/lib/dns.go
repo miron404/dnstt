@@ -283,6 +283,7 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			if c.stats != nil {
 				c.stats.kcpReceivedBytes.Add(uint64(len(p)))
 				replyClass |= c.stats.kcpReceiveWire.observe(p)
+				c.stats.ackTiming.received(time.Now(), p)
 			}
 			c.QueuePacketConn.QueueIncoming(p, addr)
 		}
@@ -445,6 +446,7 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		c.stats.recordSend(len(p), written, err)
 		if err == nil && len(p) > 0 {
 			c.stats.kcpWire.observe(p)
+			c.stats.ackTiming.sent(time.Now(),p)
 		}
 	}
 	if err != nil && tracked {

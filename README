@@ -679,3 +679,15 @@ outstanding credit to settle. Ordinary downward adjustments remain
 enabled. This is a bounded test, not proof of sustained capacity:
 successful probes may exploit the resolver's burst tolerance. It
 does not bypass KCP, alter polling, or change defaults.
+
+
+ACK experiments: `udp-ack-nodelay=1` enables kcp-go's existing immediate
+ACK flush on the UDP client, without changing its server or wire format.
+The default remains unchanged. This may increase the number of small ACK
+queries and reduce batching; it is not ACK priority or an exemption from
+pacing. When stats are enabled, ack_timing_* measures first received PUSH
+to first matching explicit ACK in a successful DNS write, using a bounded
+4096-slot conv/sequence history. Includes client KCP processing and all
+local queues, excludes network and server receipt. Repeated ACKs,
+unmatched or evicted history, cumulative UNA and unacknowledged packets
+are not latency samples. Incoming observation is before queue admission.

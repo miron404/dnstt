@@ -156,6 +156,7 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			var statsInterval time.Duration
 			kcpSendWindow := turbotunnel.QueueSize / 2
 			autoKCPWindow := false
+			ackNoDelay := false
 
 			if arg, ok := local.Req.Args.Get("doh"); ok {
 				remoteAddr = turbotunnel.DummyAddr{}
@@ -187,6 +188,17 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				pconn, err = NewTLSPacketConn(arg, dialTLSContext)
 
 			} else if arg, ok := local.Req.Args.Get("udp"); ok {
+				if value, present := local.Req.Args.Get("udp-ack-nodelay"); present {
+					switch value {
+					case "0":
+					case "1":
+						ackNoDelay = true
+					default:
+						log.Print("udp-ack-nodelay must be 0 or 1")
+						_ = local.Reject()
+						return
+					}
+				}
 				if value, ok := local.Req.Args.Get("poll"); ok {
 					pollMode, err = ParsePollMode(value)
 					if err != nil {
@@ -378,6 +390,9 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				return
 			}
 
+			if ackNoDelay {
+				conn.SetACKNoDelay(true)
+			}
 			if kcpSendWindow != turbotunnel.QueueSize/2 {
 				conn.SetWindowSize(kcpSendWindow, turbotunnel.QueueSize/2)
 			}
