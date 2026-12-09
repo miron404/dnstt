@@ -691,3 +691,18 @@ to first matching explicit ACK in a successful DNS write, using a bounded
 local queues, excludes network and server receipt. Repeated ACKs,
 unmatched or evicted history, cumulative UNA and unacknowledged packets
 are not latency samples. Incoming observation is before queue admission.
+
+
+Queue timing research (stats only): the client records accepted datagram
+fingerprints at the DNSTT WriteTo boundary and removes them at dequeue.
+queue_timing_* reports queue residence; queue_ack_* covers ACK-only
+datagrams and queue_push_* includes PUSH even if mixed with ACK.
+dns_send_* measures dequeue to successful DNS socket write, including
+encoding and pacing. Failed sends are excluded. Identical datagrams are
+matched FIFO; overflow/unmatched counters disclose missing samples.
+kcp_output_repeat_before_udp counts repeated PUSH at the client WriteTo
+boundary before the first observed successful UDP write of that conv/sn;
+includes earlier locally discarded attempts. It does not instrument the
+KCP internal postprocessing channel, or prove that a segment was generated
+before first send. History is bounded and counts evictions. No packet
+contents are logged. No queue admission or ordering policy is changed.

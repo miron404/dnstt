@@ -28,6 +28,7 @@ type udpSessionStats struct {
 	kcpWire kcpWireStats
 	kcpReceiveWire kcpWireStats
 	ackTiming ackTimingStats
+	queueTiming queueTimingStats
 	decodedTXTBytes atomic.Uint64
 	replyClasses [6]atomic.Uint64
 	kcpWindow atomic.Int32
@@ -69,6 +70,7 @@ func (c *DNSPacketConn) logUDPStats() {
 		s.kcpWire.push.Load(), s.kcpWire.repeated.Load(), s.kcpWire.ack.Load(), s.kcpWire.ackOnly.Load(), s.kcpWire.invalid.Load())
 	s.logReplyComposition("")
 	s.logACKTiming("")
+	s.logQueueTiming("")
 	log.Printf("udp-stats kcp_send_window=%d kcp_window_increases=%d kcp_window_decreases=%d", s.kcpWindow.Load(), s.kcpWindowIncreases.Load(), s.kcpWindowDecreases.Load())
 	if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 		if multi.isPaced() {
@@ -128,6 +130,7 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 				prefix := fmt.Sprintf("sample=1 session=%08x elapsed=%s ",conn.GetConv(),now.Sub(s.started).Round(time.Millisecond))
 				s.logReplyComposition(prefix)
 				s.logACKTiming(prefix)
+				s.logQueueTiming(prefix)
 				last, previousQueries, previousReplies = now, queries, replies
 			}
 		}
@@ -180,4 +183,10 @@ func (s *udpSessionStats) logACKTiming(prefix string) {
 	a:=s.ackTiming.snapshot()
 	log.Printf("udp-stats %sack_timing_samples=%d ack_timing_unmatched=%d ack_timing_repeat=%d ack_timing_total_us=%d ack_timing_max_us=%d ack_timing_over_50ms=%d ack_timing_over_200ms=%d",
 		prefix,a.samples,a.unmatched,a.repeat,a.total.Microseconds(),a.max.Microseconds(),a.over50,a.over200)
+}
+
+func (s *udpSessionStats) logQueueTiming(prefix string) {
+	a:=s.queueTiming.snapshot()
+	log.Printf("udp-stats %squeue_timing_samples=%d queue_timing_unmatched=%d queue_timing_overflow=%d queue_timing_total_us=%d queue_timing_max_us=%d queue_ack_samples=%d queue_ack_total_us=%d queue_ack_max_us=%d queue_push_samples=%d queue_push_total_us=%d queue_push_max_us=%d dns_send_samples=%d dns_send_total_us=%d dns_send_max_us=%d kcp_output_push=%d kcp_output_repeat_before_udp=%d kcp_output_repeat_after_udp=%d kcp_output_history_evictions=%d",
+		prefix,a.all.count,a.unmatched,a.overflow,a.all.total.Microseconds(),a.all.max.Microseconds(),a.ack.count,a.ack.total.Microseconds(),a.ack.max.Microseconds(),a.push.count,a.push.total.Microseconds(),a.push.max.Microseconds(),a.send.count,a.send.total.Microseconds(),a.send.max.Microseconds(),a.outputPush,a.repeatBefore,a.repeatAfter,a.evictions)
 }

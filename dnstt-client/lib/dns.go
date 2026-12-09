@@ -136,6 +136,25 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 	return c
 }
 
+// WriteTo is the KCP-to-DNSTT boundary. With diagnostics enabled, record
+// queue admission under the same lock used by the dequeue observer, so a
+// fast consumer cannot race ahead of the accepted-packet record.
+func (c *DNSPacketConn) WriteTo(p []byte, addr net.Addr) (int,error) {
+	if c.stats==nil {
+		return c.QueuePacketConn.WriteTo(p,addr)
+	}
+	s:=&c.stats.queueTiming
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now:=time.Now()
+	s.output(now,p)
+	n,err,accepted:=c.QueuePacketConn.WriteToWithResult(p,addr)
+	if accepted {
+		s.enqueue(now,p)
+	}
+	return n,err
+}
+
 // Close stops polling, unblocks packet readers, and closes the owned transport.
 // Either worker can call Close, so it must not wait for workers here.
 func (c *DNSPacketConn) Close() error {
@@ -446,7 +465,9 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		c.stats.recordSend(len(p), written, err)
 		if err == nil && len(p) > 0 {
 			c.stats.kcpWire.observe(p)
-			c.stats.ackTiming.sent(time.Now(),p)
+			now:=time.Now()
+			c.stats.ackTiming.sent(now,p)
+			c.stats.queueTiming.sent(now,p)
 		}
 	}
 	if err != nil && tracked {
@@ -493,6 +514,9 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		pollTimerExpired := timerFired && (!retryPending || retryWasTimer)
 		retryPending = false
 		if len(p) > 0 {
+			if c.stats!=nil {
+				c.stats.queueTiming.dequeue(time.Now(),p)
+			}
 			// A data-carrying packet displaces one pending poll
 			// opportunity, if any.
 			select {

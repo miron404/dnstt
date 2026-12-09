@@ -115,9 +115,17 @@ func (c *QueuePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 // WriteTo queues an outgoing packet for the given address. The queue can later
 // be retrieved using the OutgoingQueue method.
 func (c *QueuePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n,err,_:=c.WriteToWithResult(p,addr)
+	return n,err
+}
+
+// WriteToWithResult preserves WriteTo semantics but also reports whether
+// the outgoing queue accepted the packet. Diagnostics must not infer
+// admission from the successful net.PacketConn write alone.
+func (c *QueuePacketConn) WriteToWithResult(p []byte, addr net.Addr) (int, error, bool) {
 	select {
 	case <-c.closed:
-		return 0, &net.OpError{Op: "write", Net: c.LocalAddr().Network(), Addr: c.LocalAddr(), Err: c.err.Load().(error)}
+		return 0, &net.OpError{Op: "write", Net: c.LocalAddr().Network(), Addr: c.LocalAddr(), Err: c.err.Load().(error)}, false
 	default:
 	}
 	// Copy the slice so that the caller may reuse it.
@@ -132,7 +140,7 @@ func (c *QueuePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			break
 		}
 	}
-	return len(buf), nil
+	return len(buf), nil, accepted
 }
 
 // OutgoingQueueDepth returns the current peer queue depth and the highest
