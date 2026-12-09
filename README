@@ -612,3 +612,27 @@ response. For the server, there may be more space available in some
 responses and less in others (depending on the size of the corresponding
 query); the logged value is the minimum that is guaranteed to be
 supported in any response.
+
+
+Research diagnostics (when udp-stats is enabled):
+- Automatic UDP pacing also runs a bounded shadow observer with up to eight
+  overlapping one-second feedback cohorts per resolver. It records tracked
+  attempts independently of the active controller's epoch (including
+  epoch zero), but never controls pacing, admission or path selection.
+  shadow_sent counts reservations immediately before UDP write, not
+  successful writes; local errors count as failed feedback. Unfinished
+  observations at shutdown remain incomplete. shadow_sample_rate is the
+  configured rate at cohort start, not a measured average send rate.
+- Reply composition counts parsed DNS replies with no extracted KCP packet,
+  PUSH-only, PUSH mixed with ACK/control, ACK-only, control or malformed
+  KCP. No-KCP includes DNS replies that yield no tunnel payload, not just
+  valid empty TXT. decoded_txt_bytes includes tunnel framing. Unique PUSH
+  payload bytes in each direction are approximate (bounded 4096-entry
+  conv/sequence history) and include Noise/smux overhead, not application
+  goodput. This instrumentation does not authenticate or filter payloads.
+- The download-fast-fixed CI scenario compares fixed QPS 32/64/128/256,
+  unpaced, model, startup, and model without stats at fixed KCP window 64.
+  It is an exploratory three-block randomized comparison, not a
+  statistically conclusive performance test; fixed-QPS modes do not
+  impose the model's DNS window. The independent DNS-window comparison
+  and warm-session workloads are deferred.
