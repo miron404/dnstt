@@ -15,6 +15,7 @@ from pathlib import Path
 import queue
 import socket
 import socketserver
+import struct
 import subprocess
 import tempfile
 import threading
@@ -56,9 +57,30 @@ class EchoServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+def dns_error_response(query, rcode):
+    # The PT emits a single uncompressed TXT question. Preserve its exact
+    # ID and question, not its OPT record or tunnel payload as an answer.
+    if len(query)<12 or query[4:6]!=b"\x00\x01":
+        raise ValueError("unexpected test DNS question count")
+    end=12
+    while end<len(query):
+        n=query[end]
+        end+=1
+        if n==0:
+            break
+        if n>63 or end+n>len(query):
+            raise ValueError("invalid test DNS label")
+        end+=n
+    if end+4>len(query):
+        raise ValueError("short test DNS question")
+    flags=(int.from_bytes(query[2:4],"big") & 0x0100) | 0x8080 | rcode
+    return query[:2]+struct.pack("!5H",flags,1,0,0,0)+query[12:end+4]
+
+
 class Relay:
     def __init__(self, server, dead=False, rate=0, burst=16, delay=0,
-                 rate_after=None, change_after=0, drop_every=0, reply_delay=None):
+                 rate_after=None, change_after=0, drop_every=0, reply_delay=None,
+                 error_every=0, limit_rcode=0, tail_every=0, tail_delay=0):
         self.server = server
         self.dead = dead
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -84,6 +106,13 @@ class Relay:
         self.first_query = None
         self.scheduled = []
         self.sequence = 0
+        self.error_every = error_every
+        self.limit_rcode = limit_rcode
+        self.tail_every = tail_every
+        self.tail_delay = tail_delay
+        self.synthetic_errors = 0
+        self.delayed_replies = 0
+        self.rate_rejected = False
 
     def __enter__(self):
         self.thread.start()
@@ -99,6 +128,7 @@ class Relay:
             raise self.error
 
     def allow_query(self, now):
+        self.rate_rejected = False
         if self.first_query is None:
             self.first_query = now
         if self.rate_after is not None and now - self.first_query >= self.change_after:
@@ -112,7 +142,9 @@ class Relay:
         self.tokens = min(self.burst, self.tokens + (now - self.refill) * self.rate)
         self.refill = now
         if self.tokens < 1:
-            self.rate_drops += 1
+            self.rate_rejected = True
+            if not self.limit_rcode:
+                self.rate_drops += 1
             return False
         self.tokens -= 1
         return True
@@ -141,12 +173,27 @@ class Relay:
                 if addr == self.server:
                     self.replies += 1
                     if peer is not None and not self.dead:
-                        self.forward(data, peer, self.reply_delay)
+                        delay = self.reply_delay
+                        if self.tail_every and self.replies % self.tail_every == 0:
+                            delay += self.tail_delay
+                            self.delayed_replies += 1
+                        self.forward(data, peer, delay)
                 else:
                     self.queries += 1
                     peer = addr
-                    if not self.dead and self.allow_query(time.monotonic()):
-                        self.forward(data, self.server, self.delay)
+                    if self.dead:
+                        continue
+                    allowed=self.allow_query(time.monotonic())
+                    rcode=0
+                    if self.rate_rejected and self.limit_rcode:
+                        rcode=self.limit_rcode
+                    elif allowed and self.error_every and self.queries % self.error_every==0:
+                        rcode=2
+                    if rcode:
+                        self.synthetic_errors += 1
+                        self.forward(dns_error_response(data,rcode),peer,self.delay+self.reply_delay)
+                    elif allowed:
+                        self.forward(data,self.server,self.delay)
         except OSError as err:
             self.error = err
 
@@ -292,7 +339,8 @@ def run_case(socks_address, pubkey, server_address, label, options, dead_first, 
             f"relay_queries={a.queries},{b.queries} "
             f"relay_replies={a.replies},{b.replies} "
             f"rate_drops={a.rate_drops},{b.rate_drops} "
-            f"other_drops={a.random_drops},{b.random_drops} bytes={size+4 if download else 2*size}", flush=True,
+            f"other_drops={a.random_drops},{b.random_drops} bytes={size+4 if download else 2*size} "
+            f"synthetic_errors={a.synthetic_errors},{b.synthetic_errors} delayed_replies={a.delayed_replies},{b.delayed_replies}", flush=True,
         )
 
 
@@ -533,6 +581,31 @@ def run_ack_experiments(socks_address, pubkey, server_address, scenario):
                      False, relay, size=size, single=True, download=download)
 
 
+def run_field_experiments(socks_address,pubkey,server_address,scenario):
+    scenarios={
+        "servfail": ({"rate":128,"burst":8,"delay":0.04,"error_every":13},True,256*1024),
+        "overload": ({"rate":128,"burst":8,"delay":0.04,"limit_rcode":2},True,256*1024),
+        "delay-tail": ({"rate":128,"burst":8,"delay":0.04,"tail_every":9,"tail_delay":0.8},True,256*1024),
+        "mixed-echo": ({"rate":96,"burst":8,"delay":0.04,"limit_rcode":5,"error_every":17,
+                        "tail_every":11,"tail_delay":0.6},False,32*1024),
+    }
+    relay,download,size=scenarios[scenario]
+    profiles={
+        "unpaced": "",
+        "model": ";udp-qps=auto-model",
+        "model-delay": ";udp-qps=auto-model;udp-kcp-window=auto-delay",
+        "probe-delay": ";udp-qps=auto-probe;udp-kcp-window=auto-delay",
+    }
+    for trial in range(3):
+        order=list(profiles)
+        random.Random(20261209+trial).shuffle(order)
+        for profile in order:
+            label=f"field-{scenario}/{profile}/trial-{trial+1}"
+            run_case(socks_address,pubkey,server_address,label,
+                     "udp-policy=adaptive;poll=warm;udp-stats-interval=1s"+profiles[profile],
+                     False,relay,size=size,single=True,download=download)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=Path)
@@ -542,6 +615,7 @@ def main():
     parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery", "joint-echo128", "joint-echo32", "joint-rtt600", "joint-download"])
     parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow", "warm-fast", "warm-limited"])
     parser.add_argument("--ack-scenario", choices=["fast", "limited", "high-rtt", "echo-loss"])
+    parser.add_argument('--field-scenario',choices=['servfail','overload','delay-tail','mixed-echo'])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -555,6 +629,8 @@ def main():
         )
         pubkey = public.read_text().strip()
         handler = DownloadHandler if args.window_scenario in ("download32", "download600", "joint-download") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow") else EchoHandler
+        if args.field_scenario and args.field_scenario!="mixed-echo":
+            handler=DownloadHandler
         if args.ack_scenario and args.ack_scenario != "echo-loss":
             handler = DownloadHandler
         if args.model_scenario in ("warm-fast", "warm-limited"):
@@ -587,7 +663,9 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        if args.ack_scenario:
+                        if args.field_scenario:
+                            run_field_experiments(socks_address,pubkey,server_address,args.field_scenario)
+                        elif args.ack_scenario:
                             run_ack_experiments(socks_address, pubkey, server_address, args.ack_scenario)
                         elif args.model_scenario in ("warm-fast", "warm-limited"):
                             run_warm_experiments(socks_address, pubkey, server_address, args.model_scenario)
@@ -633,6 +711,15 @@ def main():
                         age = [line for line in summaries if " udp-stats queue_age_valid=" in line]
                         if len(age) != 6 or any("queue_age_valid=false" in line for line in summaries):
                             raise RuntimeError(f"invalid age tracking: {len(age)} final summaries")
+                    if args.field_scenario:
+                        outcomes=[line for line in summaries if " udp-stats dns_outcome_resolver_index=" in line]
+                        if len(outcomes)!=12:
+                            raise RuntimeError(f"expected 12 outcome summaries, got {len(outcomes)}")
+                        if args.field_scenario in ("servfail","overload","mixed-echo") and not any(
+                            int(token.split("=")[1])>0 for line in outcomes for token in line.split()
+                            if token.startswith(("dns_servfail=","dns_refused="))
+                        ):
+                            raise RuntimeError("no synthetic DNS errors matched")
                     for line in summaries:
                         print(line, flush=True)
             finally:

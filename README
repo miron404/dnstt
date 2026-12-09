@@ -748,3 +748,12 @@ invalid questions are not classified as matched outcomes. Header RCODE
 does not include extended EDNS RCODE. Existing success/failure decisions,
 timeout semantics and forwarding of replies remain unchanged. No
 resolver names, addresses or contents are included in these counters.
+
+
+Field-inspired synthetic experiments use the original server and a loopback
+relay capable of returning correctly correlated synthetic SERVFAIL/REFUSED
+responses instead of forwarding selected queries, or delaying a fraction of
+real server replies. They compare unpaced, model, model+auto-delay and
+probe+auto-delay in three randomized blocks. This is not a recursive DNS
+implementation or a reconstruction of any particular public resolver.
+No phone report, bridge address or actual resolver information is included.
