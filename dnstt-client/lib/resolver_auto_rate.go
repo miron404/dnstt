@@ -21,6 +21,7 @@ const (
 type autoRateController struct {
 	delivery bool
 	model bool
+	startup bool
 	firstReply, lastReply time.Time
 	deliveryQPS float64
 	epoch uint64
@@ -29,12 +30,21 @@ type autoRateController struct {
 	increases, decreases uint64
 }
 
+// Shorter cohorts during a bounded, clean startup probe. A loss exits
+// startup permanently for this session; subsequent adaptation is unchanged.
+func (a *autoRateController) period() time.Duration {
+	if a.startup {
+		return 500*time.Millisecond
+	}
+	return autoSamplePeriod
+}
+
 func (a *autoRateController) record(now time.Time) uint64 {
 	if a.started.IsZero() {
 		a.epoch++
 		a.started = now
 	}
-	if now.Sub(a.started) >= autoSamplePeriod {
+	if now.Sub(a.started) >= a.period() {
 		return 0
 	}
 	a.sent++
@@ -59,24 +69,35 @@ func (a *autoRateController) recordReplyTime(now time.Time) {
 }
 
 func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
-	if a.started.IsZero() || now.Sub(a.started) < autoSamplePeriod || a.completed != a.sent {
+	if a.started.IsZero() || now.Sub(a.started) < a.period() || a.completed != a.sent {
 		return
 	}
 	rate := b.rate
+	period := a.period().Seconds()
 	if a.sent >= autoMinSamples {
 		loss := float64(a.lost) / float64(a.sent)
-		saturated := float64(a.sent) >= 0.75*rate
+		saturated := float64(a.sent) >= 0.75*rate*period
 		if a.model {
-			a.deliveryQPS = cohortDeliveryRate(a.sent-a.lost, a.firstReply, a.lastReply, rate)
+			a.deliveryQPS = cohortDeliveryRateForPeriod(a.sent-a.lost, a.firstReply, a.lastReply, rate, period)
+		}
+		// Do not accelerate after any failed transaction, even if the
+		// ordinary controller would tolerate this small loss fraction.
+		if a.lost != 0 {
+			a.startup = false
 		}
 		switch {
+		case a.startup && saturated && a.deliveryQPS >= 0.85*rate:
+			rate = min(128, math.Ceil(rate*1.5))
+			if rate >= 128 {
+				a.startup = false
+			}
 		case loss >= 0.15:
 			target := math.Floor(rate*0.7)
 			// A large drop in delivered queries may require more than
 			// one multiplicative cut. Bound by observed delivery plus a
 			// small margin, but only on a heavily loaded cohort.
 			if a.delivery && saturated && loss >= 0.25 {
-				observed := float64(a.sent-a.lost)
+				observed := float64(a.sent-a.lost)/period
 				if a.model {
 					observed = a.deliveryQPS
 				}
@@ -84,12 +105,12 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 			}
 			rate = max(autoMinQPS, target)
 		case loss <= 0.05 && saturated:
-			if !a.model || a.deliveryQPS >= 0.70*rate {
+			if !a.startup && (!a.model || a.deliveryQPS >= 0.70*rate) {
 				rate = min(autoMaxQPS, max(rate+4, math.Ceil(rate*1.25)))
 			}
 		case a.delivery && loss <= 0.10 && saturated:
 			// Modest independent loss need not prevent all exploration.
-			if !a.model || a.deliveryQPS >= 0.65*rate {
+			if !a.startup && (!a.model || a.deliveryQPS >= 0.65*rate) {
 				rate = min(autoMaxQPS, max(rate+2, math.Ceil(rate*1.10)))
 			}
 		}

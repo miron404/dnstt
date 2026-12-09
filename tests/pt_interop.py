@@ -321,13 +321,13 @@ def run_auto_pacing_experiments(socks_address, pubkey, server_address, scenario)
     a, b = scenarios[scenario]
     failures = []
     for trial in range(2):
-        policies = ["adaptive", "fixed32", "auto", "auto-delivery", "auto-model"] if trial == 0 else ["auto-model", "auto-delivery", "auto", "fixed32", "adaptive"]
+        policies = ["adaptive", "fixed32", "auto", "auto-delivery", "auto-model", "auto-startup"] if trial == 0 else ["auto-startup", "auto-model", "auto-delivery", "auto", "fixed32", "adaptive"]
         for policy in policies:
             label = f"{scenario}/{policy}/trial-{trial+1}"
             options = "udp-policy=adaptive;poll=warm;udp-stats=1"
             if policy == "fixed32":
                 options += ";udp-qps=32"
-            elif policy in ("auto", "auto-delivery", "auto-model"):
+            elif policy in ("auto", "auto-delivery", "auto-model", "auto-startup"):
                 options += f";udp-qps={policy}"
             try:
                 run_case(socks_address, pubkey, server_address, label, options,
@@ -391,7 +391,7 @@ def run_model_experiments(socks_address, pubkey, server_address, scenario):
     relay, download, size = scenarios[scenario]
     failures = []
     for trial in range(2):
-        profiles = ["unpaced", "auto-delivery", "auto-model"]
+        profiles = ["unpaced", "auto-delivery", "auto-model", "auto-startup"]
         if trial:
             profiles.reverse()
         for profile in profiles:

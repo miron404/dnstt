@@ -109,3 +109,53 @@ func TestDNSModelTimeoutReleasesSlots(t *testing.T) {
 		t.Fatalf("expired transactions still counted: %d", s.paths[0].inflight)
 	}
 }
+
+func TestModelStartupRequiresCompleteCleanDemand(t *testing.T) {
+	now := time.Unix(100, 0)
+	b := newResolverBucket(32, now)
+	a := autoRateController{model:true, delivery:true, startup:true}
+	for i := 0; i < 16; i++ {
+		epoch := a.record(now.Add(time.Duration(i)*20*time.Millisecond))
+		if i != 15 {
+			a.recordReplyTime(now.Add(time.Duration(i)*20*time.Millisecond+50*time.Millisecond))
+			a.observe(epoch, true)
+		}
+	}
+	a.adjust(now.Add(500*time.Millisecond), &b)
+	if b.rate != 32 {
+		t.Fatal("startup advanced with pending feedback")
+	}
+	a.recordReplyTime(now.Add(350*time.Millisecond))
+	a.observe(a.epoch, true)
+	a.adjust(now.Add(500*time.Millisecond), &b)
+	if b.rate != 48 || !a.startup {
+		t.Fatalf("clean startup rate=%v active=%v", b.rate, a.startup)
+	}
+	now = now.Add(time.Second)
+	for i:=0;i<24;i++ {
+		e := a.record(now.Add(time.Duration(i)*15*time.Millisecond))
+		if i!=0 {
+			a.recordReplyTime(now.Add(time.Duration(i)*15*time.Millisecond+50*time.Millisecond))
+		}
+		a.observe(e,i!=0)
+	}
+	a.adjust(now.Add(500*time.Millisecond), &b)
+	if a.startup {
+		t.Fatal("startup did not exit after loss")
+	}
+}
+
+func TestModelStartupSparseDoesNotGrow(t *testing.T) {
+	now := time.Unix(100, 0)
+	b := newResolverBucket(32, now)
+	a := autoRateController{model:true, delivery:true, startup:true}
+	for i:=0;i<8;i++ {
+		e:=a.record(now)
+		a.recordReplyTime(now.Add(20*time.Millisecond))
+		a.observe(e,true)
+	}
+	a.adjust(now.Add(500*time.Millisecond),&b)
+	if b.rate != 32 || !a.startup {
+		t.Fatalf("sparse startup rate=%v active=%v",b.rate,a.startup)
+	}
+}

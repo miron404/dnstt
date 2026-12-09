@@ -15,10 +15,14 @@ const (
 // fixed send cohort spans one second; a longer response arrival span
 // lowers the estimate, while compressed responses cannot inflate it.
 func cohortDeliveryRate(delivered int, first, last time.Time, rate float64) float64 {
+	return cohortDeliveryRateForPeriod(delivered, first, last, rate, 1)
+}
+
+func cohortDeliveryRateForPeriod(delivered int, first, last time.Time, rate, period float64) float64 {
 	if delivered <= 0 || first.IsZero() || last.Before(first) || rate <= 0 {
 		return 0
 	}
-	span := max(1.0, last.Sub(first).Seconds()+1/rate)
+	span := max(period, last.Sub(first).Seconds()+1/rate)
 	return float64(delivered)/span
 }
 
@@ -65,5 +69,14 @@ func (s *resolverScheduler) configureModelPacing(now time.Time) {
 	s.modelWake = make(chan struct{}, 1)
 	for i := range s.autoRate {
 		s.autoRate[i].model = true
+	}
+}
+
+func (s *resolverScheduler) configureStartupPacing(now time.Time) {
+	s.configureModelPacing(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.autoRate {
+		s.autoRate[i].startup = true
 	}
 }

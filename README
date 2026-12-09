@@ -137,6 +137,12 @@ recent minimum data-query reply time for future research, not for
 current window admission. Diagnostics report delivery_qps, dns_window
 and dns_window_waits. This mode is opt-in and not a production default.
 
+`udp-qps=auto-startup` is a comparison profile that starts at the same
+32 QPS, but uses 500 ms cohorts and increases by 50% on complete, clean,
+well-utilized samples (up to 128 QPS in startup). Any failed transaction
+in an evaluated cohort ends startup; sparse traffic does not increase
+the rate. After startup, it follows auto-model.
+
 ## Optional UDP session diagnostics
 
 Add `udp-stats=1` to a bridge's PT arguments to log a session summary
