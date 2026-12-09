@@ -653,3 +653,13 @@ and after five seconds idle. They compare five profiles at 256/64 QPS
 respectively (three seeded randomized blocks). Phase durations exclude
 SOCKS handshake and deliberate idle; per-phase relay event deltas are not
 transaction cohorts and may include responses to previous-phase queries.
+
+
+`udp-qps=auto-continuous` is an opt-in comparison profile using the model
+DNS window and overlapping one-second feedback cohorts. Every tracked
+attempt gets a cohort even if an old query is awaiting its deadline.
+Only complete cohorts from the current rate generation can change
+that rate, preventing repeated cuts or growth from stale samples.
+The pacing range and ordinary model growth/loss thresholds are retained,
+with a reduced minimum sample count at 8 QPS. The controller does not
+use early window release or accelerated startup. No default changes.

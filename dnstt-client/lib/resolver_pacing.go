@@ -83,6 +83,9 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 		if len(s.autoRate) != 0 {
 			s.autoRate[i].adjust(now, b)
 		}
+		if len(s.continuous) != 0 {
+			s.continuous[i].adjust(now, b)
+		}
 		if wait := b.wait(); wait > 0 && (delay == 0 || wait < delay) {
 			delay = wait
 		}

@@ -77,6 +77,7 @@ func (c *DNSPacketConn) logUDPStats() {
 				i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight,
 				p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.pacingRate, p.rateIncreases, p.rateDecreases, p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup, p.windowInflight, p.windowReleased)
 			logShadow(i+1, p.shadow, "")
+			logContinuous(i+1, p.continuous, "")
 		}
 	}
 }
@@ -117,7 +118,9 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 						log.Printf("udp-stats sample=1 session=%08x elapsed=%s resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d pacing_qps=%.1f data_reply_ewma=%s poll_reply_ewma=%s delivery_qps=%.2f dns_window=%d dns_window_waits=%d startup=%t dns_window_inflight=%d dns_window_released=%d",
 							conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight, p.pacingRate,
 							p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup, p.windowInflight, p.windowReleased)
-						logShadow(i+1, p.shadow, fmt.Sprintf("sample=1 session=%08x elapsed=%s ", conn.GetConv(), now.Sub(s.started).Round(time.Millisecond)))
+						prefix := fmt.Sprintf("sample=1 session=%08x elapsed=%s ", conn.GetConv(), now.Sub(s.started).Round(time.Millisecond))
+						logShadow(i+1, p.shadow, prefix)
+						logContinuous(i+1, p.continuous, prefix)
 					}
 				}
 				s.logReplyComposition(fmt.Sprintf("sample=1 session=%08x elapsed=%s ",conn.GetConv(),now.Sub(s.started).Round(time.Millisecond)))
@@ -159,4 +162,12 @@ func (s *udpSessionStats) recordReplyComposition(class kcpPacketClass, txtLen in
 func (s *udpSessionStats) logReplyComposition(prefix string) {
 	log.Printf("udp-stats %sreply_no_kcp=%d reply_push_only=%d reply_mixed_push=%d reply_ack_only=%d reply_control=%d reply_invalid_kcp=%d decoded_txt_bytes=%d unique_uplink_push_bytes=%d unique_downlink_push_bytes=%d downlink_repeated_push=%d",
 		prefix,s.replyClasses[0].Load(),s.replyClasses[1].Load(),s.replyClasses[2].Load(),s.replyClasses[3].Load(),s.replyClasses[4].Load(),s.replyClasses[5].Load(),s.decodedTXTBytes.Load(),s.kcpWire.uniquePushBytes.Load(),s.kcpReceiveWire.uniquePushBytes.Load(),s.kcpReceiveWire.repeated.Load())
+}
+
+func logContinuous(index int, s continuousSummary, prefix string) {
+	if s.sent == 0 {
+		return
+	}
+	log.Printf("udp-stats %scontinuous_resolver_index=%d continuous_sent=%d continuous_completed=%d continuous_failed=%d continuous_cohorts=%d continuous_stale=%d continuous_overflow=%d continuous_delivery_qps=%.2f",
+		prefix,index,s.sent,s.completed,s.failed,s.cohorts,s.stale,s.overflow,s.delivery)
 }

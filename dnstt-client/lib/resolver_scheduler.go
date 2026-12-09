@@ -74,6 +74,8 @@ type resolverObservation struct {
 	windowDeadline time.Time
 	shadowEpoch uint64
 	shadowDeadline time.Time
+	continuousEpoch uint64
+	continuousDeadline time.Time
 }
 
 type resolverPath struct {
@@ -100,6 +102,7 @@ type resolverPath struct {
 	windowInflight int
 	windowReleased uint64
 	shadow shadowSummary
+	continuous continuousSummary
 }
 
 // resolverScheduler is feedback for path selection, not KCP retransmission
@@ -116,6 +119,7 @@ type resolverScheduler struct {
 	model []dnsPathModel
 	modelWake chan struct{} // coalesced reply notifications to the sender
 	shadow []shadowObserver // optional diagnostics only
+	continuous []continuousRate
 }
 
 func newResolverScheduler(n int) *resolverScheduler {
@@ -131,6 +135,9 @@ func newResolverScheduler(n int) *resolverScheduler {
 
 func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, usable bool) {
 	p := &s.paths[i]
+	if q.continuousEpoch != 0 {
+		s.continuous[i].observe(now, q.continuousEpoch, usable && now.Before(q.continuousDeadline))
+	}
 	if q.shadowEpoch != 0 {
 		s.shadow[i].observe(now, q.shadowEpoch, usable && now.Before(q.shadowDeadline))
 	}
@@ -193,6 +200,11 @@ func (s *resolverScheduler) expire(now time.Time) {
 			s.update(now, key.path, q, false)
 		} else {
 			changed := false
+			if q.continuousEpoch != 0 && !now.Before(q.continuousDeadline) {
+				s.continuous[key.path].observe(now, q.continuousEpoch, false)
+				q.continuousEpoch = 0
+				changed = true
+			}
 			if q.shadowEpoch != 0 && !now.Before(q.shadowDeadline) {
 				s.shadow[key.path].observe(now, q.shadowEpoch, false)
 				q.shadowEpoch = 0
@@ -311,6 +323,10 @@ func (s *resolverScheduler) recordStart(now time.Time, i int, query resolverQuer
 			q.rateDeadline = autoFeedbackDeadline(now, &s.paths[i], poll)
 		}
 	}
+	if len(s.continuous) != 0 {
+		q.continuousEpoch = s.continuous[i].record(now, s.pacing[i].rate)
+		q.continuousDeadline = autoFeedbackDeadline(now, &s.paths[i], poll)
+	}
 	if len(s.shadow) != 0 {
 		q.shadowEpoch = s.shadow[i].record(now, s.pacing[i].rate, q.rateEpoch == 0)
 		q.shadowDeadline = now.Add(resolverFeedbackTimeout)
@@ -378,6 +394,13 @@ func (s *resolverScheduler) copyPathsLocked() []resolverPath {
 				paths[i].windowInflight = paths[i].inflight
 			}
 		}
+	}
+	for i := range s.continuous {
+		c := &s.continuous[i]
+		paths[i].continuous = c.summary
+		paths[i].rateIncreases = c.summary.increases
+		paths[i].rateDecreases = c.summary.decreases
+		paths[i].deliveryQPS = c.summary.delivery
 	}
 	for i := range s.shadow {
 		paths[i].shadow = s.shadow[i].summary
