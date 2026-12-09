@@ -663,3 +663,19 @@ that rate, preventing repeated cuts or growth from stale samples.
 The pacing range and ordinary model growth/loss thresholds are retained,
 with a reduced minimum sample count at 8 QPS. The controller does not
 use early window release or accelerated startup. No default changes.
+
+
+`udp-qps=auto-probe` adds a bounded exploratory credit to auto-continuous.
+Only when normal tokens are exhausted, eight fresh successful ordinary
+queries have been observed at the current rate generation and no
+failure has been observed in the last second, an experiment may send
+up to four extra tracked queries, spaced by 2/R. They still obey the
+DNS window and never consume negative base tokens. No new experiment
+until all extra feedback settles. Four timely extra successes and
+eight ordinary successes sent during the trial permit a provisional
+rate increase (+50% up to 128 QPS, +25% thereafter). A failure, rate
+change or two-second trial age cancels the trial and waits for
+outstanding credit to settle. Ordinary downward adjustments remain
+enabled. This is a bounded test, not proof of sustained capacity:
+successful probes may exploit the resolver's burst tolerance. It
+does not bypass KCP, alter polling, or change defaults.

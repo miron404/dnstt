@@ -11,6 +11,7 @@ type continuousSummary struct {
 	sent, completed, failed, cohorts, stale, overflow uint64
 	increases, decreases uint64
 	delivery float64
+	probeSent, probeAccepted, probeRejected uint64
 }
 
 type continuousCohort struct {
@@ -29,6 +30,7 @@ type continuousRate struct {
 	epoch, next, generation uint64
 	slots [continuousSlots]continuousCohort
 	summary continuousSummary
+	probe rateProbe
 }
 
 func (c *continuousRate) record(now time.Time, rate float64) uint64 {
@@ -79,6 +81,7 @@ func (c *continuousRate) setRate(b *resolverBucket, rate float64) {
 		c.summary.decreases++
 	}
 	c.generation++
+	c.probe.rateChanged()
 	b.rate = rate
 	b.burst = min(rate,8)
 	b.tokens = min(b.tokens,b.burst)
@@ -113,7 +116,9 @@ func (c *continuousRate) adjust(now time.Time, b *resolverBucket) {
 			case loss<=0.10 && saturated && delivery>=0.65*rate:
 				rate = min(autoMaxQPS,max(rate+2,math.Ceil(rate*1.10)))
 			}
-			c.setRate(b,rate)
+			if !c.probe.active || rate < b.rate {
+				c.setRate(b,rate)
+			}
 		}
 		*s = continuousCohort{}
 		c.next++
@@ -126,4 +131,52 @@ func (s *resolverScheduler) configureContinuousPacing(now time.Time) {
 	defer s.mu.Unlock()
 	s.autoRate = nil
 	s.continuous = make([]continuousRate,len(s.paths))
+}
+
+func (s *resolverScheduler) configureProbePacing(now time.Time) {
+	s.configureContinuousPacing(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i:=range s.continuous {
+		s.continuous[i].probe.enabled = true
+	}
+}
+
+func (c *continuousRate) feedback(now time.Time, q resolverObservation, usable bool) {
+	slot:=&c.slots[q.continuousEpoch%continuousSlots]
+	if c.probe.enabled {
+		current:=q.continuousEpoch!=0 && slot.epoch==q.continuousEpoch && slot.generation==c.generation
+		c.probe.observe(now,q.sent,q.probeID,current,usable)
+	}
+	c.observe(now,q.continuousEpoch,usable)
+}
+
+func (c *continuousRate) adjustProbe(now time.Time,b *resolverBucket) {
+	p:=&c.probe
+	if !p.active {
+		return
+	}
+	if now.Sub(p.started)>=2*time.Second {
+		p.cancelled=true
+	}
+	if p.completed!=p.sent {
+		return
+	}
+	if p.cancelled {
+		p.active=false
+		p.cooldown=now.Add(time.Second)
+		c.summary.probeRejected++
+		return
+	}
+	if p.sent!=probeCredit || p.normalDuring<8 {
+		return
+	}
+	p.active=false
+	p.cooldown=now.Add(200*time.Millisecond)
+	c.summary.probeAccepted++
+	target:=math.Ceil(b.rate*1.25)
+	if b.rate<128 {
+		target=min(128,math.Ceil(b.rate*1.5))
+	}
+	c.setRate(b,min(autoMaxQPS,target))
 }

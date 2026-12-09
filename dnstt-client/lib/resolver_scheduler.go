@@ -76,6 +76,7 @@ type resolverObservation struct {
 	shadowDeadline time.Time
 	continuousEpoch uint64
 	continuousDeadline time.Time
+	probeID uint64
 }
 
 type resolverPath struct {
@@ -135,8 +136,8 @@ func newResolverScheduler(n int) *resolverScheduler {
 
 func (s *resolverScheduler) update(now time.Time, i int, q resolverObservation, usable bool) {
 	p := &s.paths[i]
-	if q.continuousEpoch != 0 {
-		s.continuous[i].observe(now, q.continuousEpoch, usable && now.Before(q.continuousDeadline))
+	if q.continuousEpoch != 0 || q.probeID != 0 {
+		s.continuous[i].feedback(now,q,usable && now.Before(q.continuousDeadline))
 	}
 	if q.shadowEpoch != 0 {
 		s.shadow[i].observe(now, q.shadowEpoch, usable && now.Before(q.shadowDeadline))
@@ -200,9 +201,10 @@ func (s *resolverScheduler) expire(now time.Time) {
 			s.update(now, key.path, q, false)
 		} else {
 			changed := false
-			if q.continuousEpoch != 0 && !now.Before(q.continuousDeadline) {
-				s.continuous[key.path].observe(now, q.continuousEpoch, false)
+			if (q.continuousEpoch != 0 || q.probeID != 0) && !now.Before(q.continuousDeadline) {
+				s.continuous[key.path].feedback(now,q,false)
 				q.continuousEpoch = 0
+				q.probeID = 0
 				changed = true
 			}
 			if q.shadowEpoch != 0 && !now.Before(q.shadowDeadline) {

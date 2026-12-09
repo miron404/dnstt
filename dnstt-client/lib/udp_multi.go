@@ -103,6 +103,10 @@ func newPacedUDPConn(spec, rateSpec string) (*multiUDPConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if rateSpec == "auto-probe" {
+		c.adaptive.configureProbePacing(time.Now())
+		return c, nil
+	}
 	if rateSpec == "auto-continuous" {
 		c.adaptive.configureContinuousPacing(time.Now())
 		return c, nil

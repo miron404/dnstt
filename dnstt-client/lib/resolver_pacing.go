@@ -85,6 +85,7 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 		}
 		if len(s.continuous) != 0 {
 			s.continuous[i].adjust(now, b)
+			s.continuous[i].adjustProbe(now,b)
 		}
 		if wait := b.wait(); wait > 0 && (delay == 0 || wait < delay) {
 			delay = wait
@@ -93,7 +94,14 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 	windowBlocked := false
 	i := s.chooseAvailable(now, poll, func(i int) bool {
 		if s.pacing[i].tokens < 1 {
-			return false
+			// Extra probe credit is only for trackable transactions and
+			// still must pass the same DNS window admission below.
+			if len(s.continuous)==0 || !valid || len(s.pending)>=resolverMaxPending || !s.continuous[i].probe.canExtra(now,s.pacing[i].rate) {
+				return false
+			}
+			if _,exists:=s.pending[resolverPendingKey{i,query}]; exists {
+				return false
+			}
 		}
 		if len(s.model) != 0 {
 			inflight := s.paths[i].inflight
@@ -121,7 +129,18 @@ func (s *resolverScheduler) tryStart(now time.Time, query resolverQueryKey, vali
 		}
 		return -1, false, max(delay, time.Microsecond)
 	}
-	s.pacing[i].tokens--
+	extra:=s.pacing[i].tokens<1
+	if !extra {
+		s.pacing[i].tokens--
+	}
 	i, tracked := s.recordStart(now, i, query, valid, poll)
+	if extra && tracked {
+		c:=&s.continuous[i]
+		key:=resolverPendingKey{i,query}
+		q:=s.pending[key]
+		q.probeID=c.probe.startExtra(now,s.pacing[i].rate)
+		c.summary.probeSent++
+		s.pending[key]=q
+	}
 	return i, tracked, 0
 }

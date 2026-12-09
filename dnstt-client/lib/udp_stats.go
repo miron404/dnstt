@@ -168,6 +168,6 @@ func logContinuous(index int, s continuousSummary, prefix string) {
 	if s.sent == 0 {
 		return
 	}
-	log.Printf("udp-stats %scontinuous_resolver_index=%d continuous_sent=%d continuous_completed=%d continuous_failed=%d continuous_cohorts=%d continuous_stale=%d continuous_overflow=%d continuous_delivery_qps=%.2f",
-		prefix,index,s.sent,s.completed,s.failed,s.cohorts,s.stale,s.overflow,s.delivery)
+	log.Printf("udp-stats %scontinuous_resolver_index=%d continuous_sent=%d continuous_completed=%d continuous_failed=%d continuous_cohorts=%d continuous_stale=%d continuous_overflow=%d continuous_delivery_qps=%.2f probe_sent=%d probe_accepted=%d probe_rejected=%d",
+		prefix,index,s.sent,s.completed,s.failed,s.cohorts,s.stale,s.overflow,s.delivery,s.probeSent,s.probeAccepted,s.probeRejected)
 }
