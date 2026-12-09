@@ -5,6 +5,8 @@ on:
     paths:
       - 'dnstt-client/lib/resolver_model.go'
       - 'dnstt-client/lib/resolver_continuous.go'
+      - 'dnstt-client/lib/resolver_probe.go'
+      - 'dnstt-client/lib/resolver_probe_test.go'
       - 'dnstt-client/lib/resolver_continuous_test.go'
       - 'dnstt-client/lib/resolver_auto_rate.go'
       - 'dnstt-client/lib/resolver_model_test.go'
