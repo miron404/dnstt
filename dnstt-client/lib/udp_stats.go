@@ -1,6 +1,7 @@
 package dnstt_client
 
 import (
+	"fmt"
 	"log"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,9 @@ type udpSessionStats struct {
 	deferredPolls    atomic.Uint64
 	pacedPollDeferrals atomic.Uint64
 	kcpWire kcpWireStats
+	kcpReceiveWire kcpWireStats
+	decodedTXTBytes atomic.Uint64
+	replyClasses [6]atomic.Uint64
 	kcpWindow atomic.Int32
 	kcpWindowIncreases atomic.Uint64
 	kcpWindowDecreases atomic.Uint64
@@ -62,6 +66,7 @@ func (c *DNSPacketConn) logUDPStats() {
 	log.Printf("udp-stats local_incoming_queue_drops=%d local_outgoing_queue_drops=%d queue_peak=%d", in, out, peak)
 	log.Printf("udp-stats kcp_push_segments=%d kcp_repeated_push=%d kcp_ack_segments=%d kcp_ack_only_queries=%d kcp_wire_parse_errors=%d",
 		s.kcpWire.push.Load(), s.kcpWire.repeated.Load(), s.kcpWire.ack.Load(), s.kcpWire.ackOnly.Load(), s.kcpWire.invalid.Load())
+	s.logReplyComposition("")
 	log.Printf("udp-stats kcp_send_window=%d kcp_window_increases=%d kcp_window_decreases=%d", s.kcpWindow.Load(), s.kcpWindowIncreases.Load(), s.kcpWindowDecreases.Load())
 	if multi, ok := c.transport.(*multiUDPConn); ok && multi.adaptive != nil {
 		if multi.isPaced() {
@@ -112,9 +117,10 @@ func (c *DNSPacketConn) startUDPSampling(conn *kcp.UDPSession, interval time.Dur
 						log.Printf("udp-stats sample=1 session=%08x elapsed=%s resolver_index=%d attempts=%d usable_replies=%d unsuccessful=%d feedback_timeouts=%d pending=%d pacing_qps=%.1f data_reply_ewma=%s poll_reply_ewma=%s delivery_qps=%.2f dns_window=%d dns_window_waits=%d startup=%t dns_window_inflight=%d dns_window_released=%d",
 							conn.GetConv(), now.Sub(s.started).Round(time.Millisecond), i+1, p.attempts, p.matchedOK, p.matchedError, p.timeouts, p.inflight, p.pacingRate,
 							p.latency.Round(time.Millisecond), p.pollLatency.Round(time.Millisecond), p.deliveryQPS, p.dnsWindow, p.windowWaits, p.startup, p.windowInflight, p.windowReleased)
-						logShadow(i+1, p.shadow, "sample=1 ")
+						logShadow(i+1, p.shadow, fmt.Sprintf("sample=1 session=%08x elapsed=%s ", conn.GetConv(), now.Sub(s.started).Round(time.Millisecond)))
 					}
 				}
+				s.logReplyComposition(fmt.Sprintf("sample=1 session=%08x elapsed=%s ",conn.GetConv(),now.Sub(s.started).Round(time.Millisecond)))
 				last, previousQueries, previousReplies = now, queries, replies
 			}
 		}
@@ -128,4 +134,29 @@ func logShadow(index int, s shadowSummary, prefix string) {
 	}
 	log.Printf("udp-stats %sshadow_resolver_index=%d shadow_sent=%d shadow_legacy_epoch_zero=%d shadow_completed=%d shadow_failed=%d shadow_cohorts=%d shadow_delivery_qps=%.2f shadow_sample_rate=%.1f shadow_overflow=%d",
 		prefix, index, s.sent, s.legacyGap, s.completed, s.failed, s.cohorts, s.delivery, s.sampleRate, s.overflow)
+}
+
+func (s *udpSessionStats) recordReplyComposition(class kcpPacketClass, txtLen int) {
+	s.decodedTXTBytes.Add(uint64(txtLen))
+	var index int
+	switch {
+	case class & kcpClassInvalid != 0:
+		index = 5
+	case class == 0:
+		index = 0
+	case class == kcpClassPush:
+		index = 1
+	case class & kcpClassPush != 0:
+		index = 2
+	case class == kcpClassAck:
+		index = 3
+	default:
+		index = 4
+	}
+	s.replyClasses[index].Add(1)
+}
+
+func (s *udpSessionStats) logReplyComposition(prefix string) {
+	log.Printf("udp-stats %sreply_no_kcp=%d reply_push_only=%d reply_mixed_push=%d reply_ack_only=%d reply_control=%d reply_invalid_kcp=%d decoded_txt_bytes=%d unique_uplink_push_bytes=%d unique_downlink_push_bytes=%d downlink_repeated_push=%d",
+		prefix,s.replyClasses[0].Load(),s.replyClasses[1].Load(),s.replyClasses[2].Load(),s.replyClasses[3].Load(),s.replyClasses[4].Load(),s.replyClasses[5].Load(),s.decodedTXTBytes.Load(),s.kcpWire.uniquePushBytes.Load(),s.kcpReceiveWire.uniquePushBytes.Load(),s.kcpReceiveWire.repeated.Load())
 }

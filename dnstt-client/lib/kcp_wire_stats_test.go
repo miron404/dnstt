@@ -35,3 +35,44 @@ func TestKCPWireStats(t *testing.T) {
 		t.Fatal("evicted sequence incorrectly matched")
 	}
 }
+
+func TestKCPWirePayloadClasses(t *testing.T) {
+	s := new(kcpWireStats)
+	push := testKCPSegment(kcpCmdPush, 3, []byte{1,2,3})
+	ack := testKCPSegment(kcpCmdAck, 1, nil)
+	if class := s.observe(push); class != kcpClassPush {
+		t.Fatalf("push class = %v",class)
+	}
+	if class := s.observe(append(append([]byte(nil),push...),ack...)); class != kcpClassPush|kcpClassAck {
+		t.Fatalf("mixed class = %v",class)
+	}
+	if class := s.observe(ack); class != kcpClassAck {
+		t.Fatalf("ack class = %v",class)
+	}
+	if got:=s.uniquePushBytes.Load(); got!=3 {
+		t.Fatalf("unique push bytes = %d",got)
+	}
+	binary.LittleEndian.PutUint32(push[:4],1)
+	s.observe(push)
+	if got:=s.uniquePushBytes.Load(); got!=6 {
+		t.Fatalf("different conv not counted: %d",got)
+	}
+	if class:=s.observe([]byte{1}); class!=kcpClassInvalid {
+		t.Fatalf("invalid class = %v",class)
+	}
+}
+
+func TestReplyComposition(t *testing.T) {
+	s:=new(udpSessionStats)
+	for _,class:=range []kcpPacketClass{0,kcpClassPush,kcpClassPush|kcpClassAck,kcpClassAck,kcpClassControl,kcpClassInvalid|kcpClassPush} {
+		s.recordReplyComposition(class,12)
+	}
+	for i:=range s.replyClasses {
+		if got:=s.replyClasses[i].Load(); got!=1 {
+			t.Fatalf("class %d count = %d",i,got)
+		}
+	}
+	if s.decodedTXTBytes.Load()!=72 {
+		t.Fatal("wrong TXT count")
+	}
+}

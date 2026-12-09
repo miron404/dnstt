@@ -15,13 +15,14 @@ const (
 )
 
 type kcpSequenceSlot struct {
+	conv uint32
 	seq uint32
 	valid bool
 }
 
-// kcpWireStats observes successfully sent raw KCP datagrams (DNSTT uses
-// neither KCP FEC nor packet-level encryption). The history is owned only
-// by the DNS send loop. Counters may be read by diagnostics concurrently.
+// kcpWireStats observes raw KCP datagrams (DNSTT uses neither KCP FEC nor
+// packet-level encryption). Each direction has its own single-owner
+// history; counters may be read by diagnostics concurrently.
 type kcpWireStats struct {
 	history [kcpHistorySize]kcpSequenceSlot
 	push atomic.Uint64
@@ -29,11 +30,12 @@ type kcpWireStats struct {
 	ack atomic.Uint64
 	ackOnly atomic.Uint64
 	invalid atomic.Uint64
+	uniquePushBytes atomic.Uint64
 }
 
 // Walk twice so malformed datagrams never partially update counters.
 // This is diagnostics only and does not filter or modify traffic.
-func walkKCPSegments(p []byte, visit func(cmd byte, seq uint32)) bool {
+func walkKCPSegments(p []byte, visit func(cmd byte, conv, seq, length uint32)) bool {
 	if len(p) == 0 {
 		return false
 	}
@@ -50,36 +52,49 @@ func walkKCPSegments(p []byte, visit func(cmd byte, seq uint32)) bool {
 			return false
 		}
 		if visit != nil {
-			visit(cmd, binary.LittleEndian.Uint32(p[12:16]))
+			visit(cmd, binary.LittleEndian.Uint32(p[:4]), binary.LittleEndian.Uint32(p[12:16]), n)
 		}
 		p = p[kcpHeaderLen+int(n):]
 	}
 	return true
 }
 
-func (s *kcpWireStats) observe(p []byte) {
+type kcpPacketClass uint8
+
+const (
+	kcpClassPush kcpPacketClass = 1 << iota
+	kcpClassAck
+	kcpClassControl
+	kcpClassInvalid
+)
+
+func (s *kcpWireStats) observe(p []byte) kcpPacketClass {
 	if !walkKCPSegments(p, nil) {
 		s.invalid.Add(1)
-		return
+		return kcpClassInvalid
 	}
-	onlyAck := true
-	walkKCPSegments(p, func(cmd byte, seq uint32) {
+	var class kcpPacketClass
+	walkKCPSegments(p, func(cmd byte, conv, seq, length uint32) {
 		switch cmd {
 		case kcpCmdPush:
-			onlyAck = false
+			class |= kcpClassPush
 			s.push.Add(1)
 			slot := &s.history[seq%kcpHistorySize]
-			if slot.valid && slot.seq == seq {
+			if slot.valid && slot.seq == seq && slot.conv == conv {
 				s.repeated.Add(1)
+			} else {
+				s.uniquePushBytes.Add(uint64(length))
 			}
-			*slot = kcpSequenceSlot{seq: seq, valid: true}
+			*slot = kcpSequenceSlot{conv: conv, seq: seq, valid: true}
 		case kcpCmdAck:
+			class |= kcpClassAck
 			s.ack.Add(1)
 		default:
-			onlyAck = false
+			class |= kcpClassControl
 		}
 	})
-	if onlyAck {
+	if class == kcpClassAck {
 		s.ackOnly.Add(1)
 	}
+	return class
 }

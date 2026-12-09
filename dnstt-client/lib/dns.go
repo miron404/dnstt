@@ -270,14 +270,19 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// Pull out the packets contained in the payload.
 		r := bytes.NewReader(payload)
 		anyPacket := false
+		var replyClass kcpPacketClass
 		for {
 			p, err := nextPacket(r)
 			if err != nil {
+				if err != io.EOF {
+					replyClass |= kcpClassInvalid
+				}
 				break
 			}
 			anyPacket = true
 			if c.stats != nil {
 				c.stats.kcpReceivedBytes.Add(uint64(len(p)))
+				replyClass |= c.stats.kcpReceiveWire.observe(p)
 			}
 			c.QueuePacketConn.QueueIncoming(p, addr)
 		}
@@ -286,8 +291,11 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// to poll immediately. ACKs on received data will effectively
 		// serve as another stream of polls whose rate is proportional
 		// to the rate of incoming packets.
-		if c.stats != nil && !anyPacket {
-			c.stats.noPacketReplies.Add(1)
+		if c.stats != nil {
+			c.stats.recordReplyComposition(replyClass, len(payload))
+			if !anyPacket {
+				c.stats.noPacketReplies.Add(1)
+			}
 		}
 		if anyPacket {
 			select {
