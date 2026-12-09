@@ -74,6 +74,10 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 	}
 	rate := b.rate
 	period := a.period().Seconds()
+	wasStartup := a.startup
+	if a.lost != 0 {
+		a.startup = false
+	}
 	if a.sent >= autoMinSamples {
 		loss := float64(a.lost) / float64(a.sent)
 		saturated := float64(a.sent) >= 0.75*rate*period
@@ -82,9 +86,6 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 		}
 		// Do not accelerate after any failed transaction, even if the
 		// ordinary controller would tolerate this small loss fraction.
-		if a.lost != 0 {
-			a.startup = false
-		}
 		switch {
 		case a.startup && saturated && a.deliveryQPS >= 0.85*rate:
 			rate = min(128, math.Ceil(rate*1.5))
@@ -105,12 +106,12 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 			}
 			rate = max(autoMinQPS, target)
 		case loss <= 0.05 && saturated:
-			if !a.startup && (!a.model || a.deliveryQPS >= 0.70*rate) {
+			if !wasStartup && (!a.model || a.deliveryQPS >= 0.70*rate) {
 				rate = min(autoMaxQPS, max(rate+4, math.Ceil(rate*1.25)))
 			}
 		case a.delivery && loss <= 0.10 && saturated:
 			// Modest independent loss need not prevent all exploration.
-			if !a.startup && (!a.model || a.deliveryQPS >= 0.65*rate) {
+			if !wasStartup && (!a.model || a.deliveryQPS >= 0.65*rate) {
 				rate = min(autoMaxQPS, max(rate+2, math.Ceil(rate*1.10)))
 			}
 		}

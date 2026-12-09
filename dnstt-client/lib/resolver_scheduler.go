@@ -91,6 +91,7 @@ type resolverPath struct {
 	rateIncreases uint64
 	rateDecreases uint64
 	deliveryQPS float64
+	startup bool
 	dnsWindow int
 	windowWaits uint64
 }
@@ -326,6 +327,7 @@ func (s *resolverScheduler) copyPathsLocked() []resolverPath {
 			paths[i].rateIncreases = s.autoRate[i].increases
 			paths[i].rateDecreases = s.autoRate[i].decreases
 			paths[i].deliveryQPS = s.autoRate[i].deliveryQPS
+			paths[i].startup = s.autoRate[i].startup
 		}
 		if len(s.model) != 0 {
 			paths[i].dnsWindow = s.model[i].window(s.pacing[i].rate)

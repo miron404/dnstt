@@ -159,3 +159,30 @@ func TestModelStartupSparseDoesNotGrow(t *testing.T) {
 		t.Fatalf("sparse startup rate=%v active=%v",b.rate,a.startup)
 	}
 }
+
+func TestModelStartupSparseLossExits(t *testing.T) {
+	now := time.Unix(100, 0)
+	b := newResolverBucket(32, now)
+	a := autoRateController{model:true, delivery:true, startup:true}
+	a.observe(a.record(now), false)
+	a.adjust(now.Add(500*time.Millisecond), &b)
+	if a.startup || b.rate != 32 || a.period() != time.Second {
+		t.Fatal("sparse loss did not end startup")
+	}
+}
+
+func TestModelStartupCap(t *testing.T) {
+	now := time.Unix(100, 0)
+	b := newResolverBucket(108, now)
+	a := autoRateController{model:true, delivery:true, startup:true}
+	for i:=0;i<54;i++ {
+		at:=now.Add(time.Duration(i)*9*time.Millisecond)
+		e:=a.record(at)
+		a.recordReplyTime(at.Add(10*time.Millisecond))
+		a.observe(e,true)
+	}
+	a.adjust(now.Add(500*time.Millisecond), &b)
+	if a.startup || b.rate != 128 || a.period() != time.Second {
+		t.Fatalf("startup cap rate=%v active=%v",b.rate,a.startup)
+	}
+}
