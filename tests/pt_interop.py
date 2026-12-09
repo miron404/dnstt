@@ -595,15 +595,50 @@ def run_field_experiments(socks_address,pubkey,server_address,scenario):
         "model": ";udp-qps=auto-model",
         "model-delay": ";udp-qps=auto-model;udp-kcp-window=auto-delay",
         "probe-delay": ";udp-qps=auto-probe;udp-kcp-window=auto-delay",
+        "model-ack-aware": ";udp-qps=auto-model",
+        "model-delay-ack-aware": ";udp-qps=auto-model;udp-kcp-window=auto-delay",
     }
     for trial in range(3):
         order=list(profiles)
         random.Random(20261209+trial).shuffle(order)
         for profile in order:
             label=f"field-{scenario}/{profile}/trial-{trial+1}"
+            poll="ack-aware" if profile.endswith("-ack-aware") else "warm"
             run_case(socks_address,pubkey,server_address,label,
-                     "udp-policy=adaptive;poll=warm;udp-stats-interval=1s"+profiles[profile],
+                     f"udp-policy=adaptive;poll={poll};udp-stats-interval=1s"+profiles[profile],
                      False,relay,size=size,single=True,download=download)
+
+
+def run_field_interactive(socks_address,pubkey,server_address,scenario):
+    relay={"rate":128,"burst":8,"delay":0.04}
+    if scenario=="interactive-mixed":
+        relay.update(limit_rcode=2,error_every=19,tail_every=13,tail_delay=0.6)
+    for trial in range(3):
+        candidates=[(window,poll) for window in ("64","auto-delay") for poll in ("warm","ack-aware")]
+        random.Random(20261209+trial).shuffle(candidates)
+        for window,poll in candidates:
+            label=f"{scenario}/window-{window}-{poll}/trial-{trial+1}"
+            with Relay(server_address,**relay) as a:
+                options=f"udp-policy=adaptive;poll={poll};udp-qps=auto-model;udp-kcp-window={window};udp-stats-interval=1s"
+                args=f"domain=t.example.com;pubkey={pubkey};udp={endpoint(a.address)};{options}"
+                started=time.monotonic()
+                with open_socks(socks_address,args) as sock:
+                    handshake=time.monotonic()-started
+                    for phase,size,pause in (("short1",1024,0),("short2",1024,5),("short3",1024,10),
+                                            ("bulk1",128*1024,0),("bulk2",128*1024,0),("resume",1024,10)):
+                        if pause:
+                            time.sleep(pause)
+                        before=(a.queries,a.synthetic_errors)
+                        start=time.monotonic()
+                        sock.sendall(size.to_bytes(4,"big"))
+                        first=read_exact(sock,1)
+                        ttfb=time.monotonic()-start
+                        if first+read_exact(sock,size-1)!=test_payload(size):
+                            raise AssertionError(f"{label}/{phase}: corrupt payload")
+                        elapsed=time.monotonic()-start
+                        print(f"{label}: phase={phase} OK, handshake={handshake:.3f}s "
+                              f"ttfb={ttfb:.3f}s transfer={elapsed:.3f}s "
+                              f"queries={a.queries-before[0]} synthetic_errors={a.synthetic_errors-before[1]} bytes={size}",flush=True)
 
 
 def main():
@@ -615,7 +650,7 @@ def main():
     parser.add_argument("--window-scenario", choices=["echo32", "echo128", "download32", "rtt200", "rtt600", "rtt1000", "asymmetric-loss", "download600", "auto-capacity-change", "auto-capacity-recovery", "joint-echo128", "joint-echo32", "joint-rtt600", "joint-download"])
     parser.add_argument("--model-scenario", choices=["download600", "download80", "echo-loss", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow", "warm-fast", "warm-limited"])
     parser.add_argument("--ack-scenario", choices=["fast", "limited", "high-rtt", "echo-loss"])
-    parser.add_argument('--field-scenario',choices=['servfail','overload','delay-tail','mixed-echo'])
+    parser.add_argument('--field-scenario',choices=['servfail','overload','delay-tail','mixed-echo','interactive-clean','interactive-mixed'])
     args = parser.parse_args()
     client = str(args.client.resolve())
     server = str(args.server.resolve())
@@ -630,7 +665,7 @@ def main():
         pubkey = public.read_text().strip()
         handler = DownloadHandler if args.window_scenario in ("download32", "download600", "joint-download") or args.model_scenario in ("download600", "download80", "download-fast", "download-limited", "download-fast-fixed", "download-window-fast", "download-window-slow") else EchoHandler
         if args.field_scenario and args.field_scenario!="mixed-echo":
-            handler=DownloadHandler
+            handler=WarmDownloadHandler if args.field_scenario.startswith("interactive-") else DownloadHandler
         if args.ack_scenario and args.ack_scenario != "echo-loss":
             handler = DownloadHandler
         if args.model_scenario in ("warm-fast", "warm-limited"):
@@ -663,7 +698,9 @@ def main():
                             raise RuntimeError(f"unexpected client method: {advertised}")
                         host, port = advertised[3].rsplit(":", 1)
                         socks_address = (host, int(port))
-                        if args.field_scenario:
+                        if args.field_scenario and args.field_scenario.startswith('interactive-'):
+                            run_field_interactive(socks_address,pubkey,server_address,args.field_scenario)
+                        elif args.field_scenario:
                             run_field_experiments(socks_address,pubkey,server_address,args.field_scenario)
                         elif args.ack_scenario:
                             run_ack_experiments(socks_address, pubkey, server_address, args.ack_scenario)
@@ -686,6 +723,7 @@ def main():
                             run_case(socks_address, pubkey, server_address, "continuous-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto-continuous;udp-stats=1", False, size=4*1024)
                             run_case(socks_address, pubkey, server_address, "probe-pacing", "udp-policy=adaptive;poll=warm;udp-qps=auto-probe;udp-stats=1", False, size=16*1024)
                             run_case(socks_address, pubkey, server_address, "delay-window-no-stats", "udp-policy=adaptive;poll=warm;udp-qps=auto-probe;udp-kcp-window=auto-delay", False, size=16*1024, single=True)
+                            run_case(socks_address, pubkey, server_address, "ack-aware-no-stats", "udp-policy=adaptive;poll=ack-aware;udp-qps=auto-model", False, size=16*1024, single=True)
                     stats = (root / "client-state" / "stderr.log").read_text()
                     # Only print the new aggregate diagnostic lines, not the
                     # PT's other logs (which may contain bridge arguments).
@@ -713,9 +751,10 @@ def main():
                             raise RuntimeError(f"invalid age tracking: {len(age)} final summaries")
                     if args.field_scenario:
                         outcomes=[line for line in summaries if " udp-stats dns_outcome_resolver_index=" in line]
-                        if len(outcomes)!=12:
-                            raise RuntimeError(f"expected 12 outcome summaries, got {len(outcomes)}")
-                        if args.field_scenario in ("servfail","overload","mixed-echo") and not any(
+                        expected=12 if args.field_scenario.startswith("interactive-") else 18
+                        if len(outcomes)!=expected:
+                            raise RuntimeError(f"expected {expected} outcome summaries, got {len(outcomes)}")
+                        if args.field_scenario in ("servfail","overload","mixed-echo","interactive-mixed") and not any(
                             int(token.split("=")[1])>0 for line in outcomes for token in line.split()
                             if token.startswith(("dns_servfail=","dns_refused="))
                         ):

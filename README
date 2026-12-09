@@ -771,3 +771,12 @@ immediate downstream availability, and the extra tracking may cost CPU.
 `ack_poll_suppressed` counts skipped opportunities, not saved DNS
 queries (some opportunities would otherwise have been displaced by data).
 No default changes.
+
+Field feedback comparison now also pairs warm and ack-aware polling
+at model pacing with fixed64 and auto-delay KCP windows. Interactive
+scenarios use a single verified PT connection with three short responses
+(0/5/10 second waits), two 128KiB downloads and a short response after
+10 seconds, with first-byte timing. 72 single-transfer and 144
+interactive-phase measurements across six jobs. No-stats smoke coverage
+is included. The interactive test measures a local application round
+trip over DNSTT, not real HTTP/TLS or Tor exit latency.

@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [servfail, overload, delay-tail, mixed-echo]
+        scenario: [servfail, overload, delay-tail, mixed-echo, interactive-clean, interactive-mixed]
     steps:
       - uses: actions/checkout@v4
         with:
