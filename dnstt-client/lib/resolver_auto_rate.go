@@ -21,6 +21,8 @@ const (
 type autoRateController struct {
 	delivery bool
 	model bool
+	// Experiment only: bypass the arrival-span growth gate, not loss feedback.
+	ignoreGrowthGate bool
 	startup bool
 	firstReply, lastReply time.Time
 	deliveryQPS float64
@@ -106,12 +108,12 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 			}
 			rate = max(autoMinQPS, target)
 		case loss <= 0.05 && saturated:
-			if !wasStartup && (!a.model || a.deliveryQPS >= 0.70*rate) {
+			if !wasStartup && (!a.model || a.ignoreGrowthGate || a.deliveryQPS >= 0.70*rate) {
 				rate = min(autoMaxQPS, max(rate+4, math.Ceil(rate*1.25)))
 			}
 		case a.delivery && loss <= 0.10 && saturated:
 			// Modest independent loss need not prevent all exploration.
-			if !wasStartup && (!a.model || a.deliveryQPS >= 0.65*rate) {
+			if !wasStartup && (!a.model || a.ignoreGrowthGate || a.deliveryQPS >= 0.65*rate) {
 				rate = min(autoMaxQPS, max(rate+2, math.Ceil(rate*1.10)))
 			}
 		}

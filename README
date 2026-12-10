@@ -799,8 +799,12 @@ The bounded mode logs its base reply estimate separately.
 
 Bounded-window comparison: model, probe and known fixed rate each
 with model/ bounded DNS admission, plus auto-delivery with model DNS
-admission as a feedback comparator. All use warm polling and KCP
-auto-delay. Five scenarios x three randomized blocks x seven profiles
-(105 transfers). Fixed rate is an oracle comparator, not a proposed
+admission as a feedback comparator. The experimental
+`udp-qps=auto-model-no-growth-gate` profile retains the Auto-model
+window, feedback deadlines, demand checks and severe-loss cut, but
+disables the arrival-span gate for ordinary rate increases. It is an
+ablation, not a recommended replacement. All use warm polling and KCP
+auto-delay. Five scenarios x three randomized blocks x eight profiles
+(120 transfers). Fixed rate is an oracle comparator, not a proposed
 automatic algorithm. Requires window and outcome summaries and adds
 a no-stats baseline smoke test. No production defaults change.

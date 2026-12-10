@@ -74,3 +74,58 @@ func TestModelGrowthGateWithLosslessReplyTails(t *testing.T) {
 		})
 	}
 }
+
+// The ablation changes only the ordinary growth gate. It retains
+// demand checks, the model sample, and the original severe-loss cut.
+func TestModelGrowthGateAblation(t *testing.T) {
+	start := time.Unix(100, 0)
+	for _, tc := range []struct {
+		name string
+		sent, usable int
+		model, ablation float64
+	}{
+		{"lossless-tail", 32, 32, 32, 40},
+		{"moderate-loss-tail", 32, 30, 32, 36},
+		{"severe-loss-tail", 32, 16, 11, 11},
+		{"sparse-demand", 8, 8, 32, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sample float64
+			for _, bypass := range []bool{false, true} {
+				s := newResolverScheduler(1)
+				if bypass {
+					s.configureModelGrowthAblation(start)
+				} else {
+					s.configureModelPacing(start)
+				}
+				a, b := &s.autoRate[0], &s.pacing[0]
+				if !a.model || !a.delivery || a.startup || a.ignoreGrowthGate != bypass || len(s.model) != 1 {
+					t.Fatal("ablation changed model configuration")
+				}
+				for i := 0; i < tc.sent; i++ {
+					a.record(start.Add(time.Duration(i)*time.Second/32))
+				}
+				for i := 0; i < tc.sent; i++ {
+					ok := i < tc.usable
+					if ok {
+						a.recordReplyTime(start.Add(100*time.Millisecond + time.Duration(i)*1600*time.Millisecond/time.Duration(tc.usable-1)))
+					}
+					a.observe(a.epoch, ok)
+				}
+				a.adjust(start.Add(3*time.Second), b)
+				want := tc.model
+				if bypass {
+					want = tc.ablation
+					if a.deliveryQPS != sample {
+						t.Fatal("ablation changed delivery sample")
+					}
+				} else {
+					sample = a.deliveryQPS
+				}
+				if b.rate != want {
+					t.Fatalf("bypass=%v rate=%v want=%v sample=%.3f", bypass, b.rate, want, a.deliveryQPS)
+				}
+			}
+		})
+	}
+}

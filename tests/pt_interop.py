@@ -656,6 +656,8 @@ def run_bounded_window_experiments(socks_address,pubkey,server_address,scenario)
     # Same DNS model window, but no arrival-span gate on growth.
     # This is a comparator, not a pure one-line ablation of auto-model.
     candidates.append(("auto-delivery","model"))
+    # Pure ablation: same model/window/loss cut; omit only ordinary growth gate.
+    candidates.append(("auto-model-no-growth-gate","model"))
     for trial in range(3):
         order=list(candidates)
         random.Random(20261209+trial).shuffle(order)
@@ -794,7 +796,7 @@ def main():
                     if args.bounded_scenario:
                         windows=[line for line in summaries if " udp-stats dns_bounded_resolver_index=" in line]
                         outcomes=[line for line in summaries if " udp-stats dns_outcome_resolver_index=" in line]
-                        if len(windows)!=9 or len(outcomes)!=21:
+                        if len(windows)!=9 or len(outcomes)!=24:
                             raise RuntimeError(f"incomplete window telemetry: {len(windows)}/{len(outcomes)}")
                     for line in summaries:
                         print(line, flush=True)

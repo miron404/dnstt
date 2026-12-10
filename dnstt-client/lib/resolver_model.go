@@ -92,6 +92,17 @@ func (s *resolverScheduler) configureModelPacing(now time.Time) {
 	}
 }
 
+// configureModelGrowthAblation isolates the ordinary growth gate. The
+// arrival-span sample remains in use for severe-loss cuts and telemetry.
+func (s *resolverScheduler) configureModelGrowthAblation(now time.Time) {
+	s.configureModelPacing(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.autoRate {
+		s.autoRate[i].ignoreGrowthGate = true
+	}
+}
+
 func (s *resolverScheduler) configureStartupPacing(now time.Time) {
 	s.configureModelPacing(now)
 	s.mu.Lock()
