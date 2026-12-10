@@ -1,0 +1,36 @@
+name: Baseline bridge interoperability
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'dnstt-client/**'
+      - 'turbotunnel/**'
+      - 'dns/**'
+      - 'noise/**'
+      - 'tests/pt_interop.py'
+      - '.github/workflows/bridge-interop.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build current PT client
+        run: go build -o "$RUNNER_TEMP/dnstt-client" ./dnstt-client
+      - name: Build original, unpatched PT server
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/dnstt-baseline" f1b9b97a269f83bad41d2ceef291b4d2c161cd11
+          cd "$RUNNER_TEMP/dnstt-baseline"
+          go build -o "$RUNNER_TEMP/dnstt-server-baseline" ./dnstt-server
+      - name: Exercise SOCKS PT and UDP relay scenarios
+        run: python3 tests/pt_interop.py --client "$RUNNER_TEMP/dnstt-client" --server "$RUNNER_TEMP/dnstt-server-baseline"

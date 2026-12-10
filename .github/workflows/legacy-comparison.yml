@@ -1,0 +1,36 @@
+name: Original versus fork transport comparison
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tests/legacy_comparison.py'
+      - 'dnstt-client/lib/resolver_auto_rate.go'
+      - 'dnstt-client/lib/resolver_robust_growth_test.go'
+      - '.github/workflows/legacy-comparison.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [clean, tail, high-rtt, mixed-echo, capacity-drop, low32-tail, late-drop, capacity-rise]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go build -o "$RUNNER_TEMP/dnstt-client" ./dnstt-client
+      - name: Build original client and server at pinned revision
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/dnstt-baseline" f1b9b97a269f83bad41d2ceef291b4d2c161cd11
+          cd "$RUNNER_TEMP/dnstt-baseline"
+          go build -o "$RUNNER_TEMP/dnstt-client-baseline" ./dnstt-client
+          go build -o "$RUNNER_TEMP/dnstt-server-baseline" ./dnstt-server
+      - name: Compare original and fork without optional telemetry
+        run: python3 tests/legacy_comparison.py --focused --scenario "${{ matrix.scenario }}" --client "$RUNNER_TEMP/dnstt-client" --original-client "$RUNNER_TEMP/dnstt-client-baseline" --server "$RUNNER_TEMP/dnstt-server-baseline"

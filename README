@@ -11,6 +11,189 @@ The documentation here is not updated fully to reflect these patches.
 If you want to use the original DNSTT project as intended, please use the original code
 which can be found here: https://www.bamsoftware.com/software/dnstt/
 
+## UDP resolver lists (managed PT)
+
+The client accepts a comma-separated list of UDP resolver addresses in
+the SOCKS bridge argument `udp`, for example
+`udp=192.0.2.53:53,198.51.100.53:53` (documentation-only addresses).
+Each resolver must be able to resolve the same tunnel domain to the same
+DNSTT server. IPv6 literals use the usual bracketed host:port syntax.
+Queries are assigned round-robin, not duplicated. All responses from
+configured resolver endpoints belong to the same logical KCP peer and
+client ID; responses from other endpoints are discarded.
+
+This is opt-in. A single address continues to use the original UDP
+transport. Round-robin is not adaptive failover: a slow or unavailable
+resolver may reduce throughput, and using multiple resolvers exposes
+plaintext DNS metadata to each of them. The server and tunnel wire
+format are unchanged.
+
+### Experimental adaptive resolver selection
+
+Set the optional bridge argument `udp-policy=adaptive` alongside the
+UDP resolver list. The default `round-robin` behavior is unchanged.
+Adaptive selection uses matched DNS transactions (resolver endpoint,
+ID and case-insensitive question name) to estimate reply latency, recent
+success rate, and outstanding work. Empty poll and KCP-carrying query
+latencies are tracked separately, and unverified paths have at most one
+outstanding probe while a verified path remains available. Three consecutive unsuccessful
+transactions temporarily cool down a path; paths are periodically
+retested, and the last usable path is never permanently excluded.
+Queries are never duplicated and late or unmatched replies are still
+passed to the original DNSTT parser if they came from a configured endpoint.
+
+These estimates include any time the authoritative server holds a poll;
+they are not pure network RTT. The feedback timeout is 3 seconds, which
+may misclassify very slow but usable paths. This is experimental selection,
+not DNS-level congestion control or a guarantee of higher throughput.
+
+## UDP polling profiles (managed PT)
+
+The optional bridge argument `poll=legacy|warm|responsive|inflight` selects an idle
+poll schedule. It does not change the DNSTT protocol, KCP configuration,
+or data-triggered polling. With no option the original behavior is used.
+
+* `legacy`: exponential backoff from 500 ms to 10 seconds.
+* `warm`: cap timer-driven polls at 1 second for 10 seconds after actual
+  data or a data-triggered poll, then return to the original backoff.
+* `responsive`: always cap timer-driven polls at 1 second.
+* `inflight`: use warm backoff, but defer timer-driven polls briefly when
+  a matched DNS transaction less than one second old is still outstanding.
+  This is a bounded scheduling hint; it never suppresses a KCP packet or
+  a data-triggered poll.
+
+KCP and smux keepalive packets can also count as activity; warm is not
+an application-level idle detector.
+
+These are experimental alternatives for interactive workloads, not
+throughput promises. Lower idle gaps consume more queries and may worsen
+performance on rate-limited resolvers; select deliberately. Only UDP is
+affected by this bridge argument.
+
+## Experimental manual UDP pacing
+
+With `udp-policy=adaptive`, optionally set `udp-qps=100` to apply
+a 100-query-per-second token bucket to each configured resolver, or
+`udp-qps=25,160` for different limits in the order of the deduplicated
+UDP resolver list. Rates are integers from 1 to 10000. No rate limit is
+applied without this option. Each path allows a small burst of at most
+eight queries; selection considers paths with available tokens. If no
+eligible path has budget, the DNS sender waits, without reserving a
+pending transaction. Closing the socket interrupts that wait. Empty polls
+that would need to wait are deferred, so an arriving KCP packet can use
+the next available token. The polling timer and in-flight observations
+are measured from the actual send rather than from queueing.
+
+This is an experimental manually configured ceiling, not automatic
+congestion control. Too small a budget can increase latency, fill the
+KCP send queue and trigger retransmissions before a packet reaches the
+wire. The appropriate rate is resolver- and network-dependent.
+
+## Experimental automatic UDP pacing
+
+With `udp-policy=adaptive;udp-qps=auto` (separate PT arguments), the
+client starts each resolver at 32 queries/second and adjusts independently
+within 8–256 queries/second. It uses one-second send cohorts and waits for
+every tracked query in a cohort to receive feedback or expire before
+making a rate decision. A cohort with at least eight observations and
+15% or more unsuccessful transactions reduces the rate by 30%; a cohort
+with at most 5% unsuccessful transactions and at least 75% of the current
+rate in attempted queries increases it by 25% (at least four QPS).
+
+The rates and thresholds are experimental, not discovered hard limits.
+Unsuccessful DNS replies and timeouts are imperfect congestion signals;
+ordinary loss, resolver errors and server processing can also affect them.
+The algorithm does not increase its rate on sparse traffic. The original
+unpaced behavior and manually configured rates remain unchanged. The
+session diagnostics show the final rate and adjustment counts per path.
+
+The separate research profile `udp-qps=auto-delivery` uses the same
+initial rate and bounds, but cuts more strongly on large losses when
+the sampled rate is saturated, cautiously explores at 5–10% loss, and
+can classify pacing feedback earlier (1.5–3 seconds based on reply
+latency). Early feedback never removes the original DNS transaction or
+drops a late reply. This profile is experimental; it may underestimate
+capacity on high-delay paths. It is not the default.
+
+## Experimental DNS delivery model
+
+`udp-policy=adaptive;udp-qps=auto-model` adds a per-resolver outstanding
+query limit to the auto-delivery profile. It uses completed one-second
+send cohorts, measuring usable replies over the longer of the send
+sampling interval and reply arrival span (plus one nominal send interval).
+This is a conservative transaction delivery sample, not application
+goodput or an implementation of BBR. The pacing rate remains 8–256 QPS.
+
+The window target is approximately 1.5 times the pacing rate times
+observed mixed-query reply latency, plus four, bounded to 8–256 queries.
+Two slots are reserved for KCP-carrying queries; empty polls defer when
+the remaining slots are full. Matched replies wake a blocked data sender;
+a bounded timer also permits timeout recovery. The window is an admission
+heuristic, not a fully specified loss-based congestion controller.
+Server hold is included in reply latency
+because held transactions occupy window slots. Ordinary DNS timeout
+and late-reply handling are unchanged. The estimator also records a
+recent minimum data-query reply time for future research, not for
+current window admission. Diagnostics report delivery_qps, dns_window
+and dns_window_waits. This mode is opt-in and not a production default.
+
+`udp-qps=auto-startup` is a comparison profile that starts at the same
+32 QPS, but uses 500 ms cohorts and increases by 50% on complete, clean,
+well-utilized samples (up to 128 QPS in startup). Any failed transaction
+in an evaluated cohort ends startup; sparse traffic does not increase
+the rate. After startup, it follows auto-model.
+
+`udp-qps=auto-recovery` uses ordinary auto-model pacing but releases
+DNS admission credit at the early pacing feedback deadline (1.5–3 s)
+for every tracked query, while keeping the original transaction until
+reply or the normal 3 s timeout. Late usable replies still reach KCP.
+The window counts active admission reservations, not all DNS queries
+that could still return. This is an experimental tradeoff: recovery can
+be faster, but a long server hold may release credit prematurely.
+
+## Optional UDP session diagnostics
+
+Add `udp-stats=1` to a bridge's PT arguments to log a session summary
+on stderr when it closes. It reports DNS query attempts (empty or carrying
+KCP), wire byte counts, write failures, received datagrams, DNS parse errors,
+replies without a complete KCP packet, KCP packet bytes and deferred poll
+checks. Adaptive selection additionally reports each configured resolver
+by its one-based index, not its address, including matched outcomes,
+feedback timeouts, pending observations and separate latency estimates.
+
+Local queue overflow counters distinguish dropped KCP packets inside the
+client from DNS/network losses. Pacing diagnostics additionally report the
+number of sends that waited for a token, their total wait and longest wait
+(excluding deferred empty polls and sends canceled by shutdown).
+
+For time-series measurements set `udp-stats-interval=2s` (1s to 1m;
+implicitly enables diagnostics). Cumulative samples include actual query
+and reply rates over each interval, local queue depth and observed peak,
+KCP SRTT/RTO, and per-resolver feedback/rate estimates.
+KCP RTT includes transport queueing; it is not raw DNS RTT. Diagnostics
+also count outgoing KCP PUSH segments, repeated PUSH sequence numbers
+observed on successful DNS sends, ACK segments and ACK-only queries.
+Repeated PUSH detection uses a bounded 4096-sequence history; it is not
+KCP's exact internal retransmission count and does not include dropped
+packets that never reached the DNS socket.
+
+For controlled KCP/pacing comparisons, `udp-kcp-window=16` changes the
+client send window only, within 8–64 segments. The default 64 and receive
+window are unchanged; smaller values may reduce bursts but limit uploads.
+The experimental `udp-kcp-window=auto` requires one paced UDP resolver.
+It starts at 16 segments, estimates a target from the query budget and
+measured data-query reply latency, then adjusts within 8–64 segments.
+Sustained local queue pressure or newly observed drops take precedence
+over the target. Stale feedback cannot increase the window. This is a
+heuristic, not a measurement of KCP bandwidth-delay product. It never
+changes the receive window or KCP retransmission logic.
+
+These counters are for local testing, not remote analytics. KCP packet
+bytes include protocol overhead and retransmissions; they are not Tor
+application goodput. The summary itself contains no domain, keys, query
+names or payloads. Existing PT logs are not changed by this option.
+No additional logging occurs unless explicitly enabled.
+
 ## Original README
 
 Userspace DNS tunnel with support for DoH and DoT
@@ -429,3 +612,223 @@ response. For the server, there may be more space available in some
 responses and less in others (depending on the size of the corresponding
 query); the logged value is the minimum that is guaranteed to be
 supported in any response.
+
+
+Research diagnostics (when udp-stats is enabled):
+- Automatic UDP pacing also runs a bounded shadow observer with up to eight
+  overlapping one-second feedback cohorts per resolver. It records tracked
+  attempts independently of the active controller's epoch (including
+  epoch zero), but never controls pacing, admission or path selection.
+  shadow_sent counts reservations immediately before UDP write, not
+  successful writes; local errors count as failed feedback. Unfinished
+  observations at shutdown remain incomplete. shadow_sample_rate is the
+  configured rate at cohort start, not a measured average send rate.
+- Reply composition counts parsed DNS replies with no extracted KCP packet,
+  PUSH-only, PUSH mixed with ACK/control, ACK-only, control or malformed
+  KCP. No-KCP includes DNS replies that yield no tunnel payload, not just
+  valid empty TXT. decoded_txt_bytes includes tunnel framing. Unique PUSH
+  payload bytes in each direction are approximate (bounded 4096-entry
+  conv/sequence history) and include Noise/smux overhead, not application
+  goodput. This instrumentation does not authenticate or filter payloads.
+- The download-fast-fixed CI scenario compares fixed QPS 32/64/128/256,
+  unpaced, model, startup, and model without stats at fixed KCP window 64.
+  It is an exploratory three-block randomized comparison, not a
+  statistically conclusive performance test; fixed-QPS modes do not
+  impose the model's DNS window. The independent DNS-window comparison
+  and warm-session workloads are deferred.
+
+
+For independent pacing/window experiments, `udp-dns-window=model` enables
+the model's DNS admission heuristic at a fixed QPS, while
+`udp-dns-window=16` fixes the per-resolver admission window (8–256).
+Requires paced UDP. Empty polls reserve two slots for KCP traffic.
+Existing profiles without this argument retain their original behavior.
+The download-window-fast/slow CI scenarios compare no DNS window, model,
+16 and 64 at two fixed rates, three seeded randomized blocks per scenario.
+
+
+The warm-fast and warm-limited scenarios download three byte-verified
+payloads on the same SOCKS/KCP connection: cold, immediately repeated,
+and after five seconds idle. They compare five profiles at 256/64 QPS
+respectively (three seeded randomized blocks). Phase durations exclude
+SOCKS handshake and deliberate idle; per-phase relay event deltas are not
+transaction cohorts and may include responses to previous-phase queries.
+
+
+`udp-qps=auto-continuous` is an opt-in comparison profile using the model
+DNS window and overlapping one-second feedback cohorts. Every tracked
+attempt gets a cohort even if an old query is awaiting its deadline.
+Only complete cohorts from the current rate generation can change
+that rate, preventing repeated cuts or growth from stale samples.
+The pacing range and ordinary model growth/loss thresholds are retained,
+with a reduced minimum sample count at 8 QPS. The controller does not
+use early window release or accelerated startup. No default changes.
+
+
+`udp-qps=auto-probe` adds a bounded exploratory credit to auto-continuous.
+Only when normal tokens are exhausted, eight fresh successful ordinary
+queries have been observed at the current rate generation and no
+failure has been observed in the last second, an experiment may send
+up to four extra tracked queries, spaced by 2/R. They still obey the
+DNS window and never consume negative base tokens. No new experiment
+until all extra feedback settles. Four timely extra successes and
+eight ordinary successes sent during the trial permit a provisional
+rate increase (+50% up to 128 QPS, +25% thereafter). A failure, rate
+change or two-second trial age cancels the trial and waits for
+outstanding credit to settle. Ordinary downward adjustments remain
+enabled. This is a bounded test, not proof of sustained capacity:
+successful probes may exploit the resolver's burst tolerance. It
+does not bypass KCP, alter polling, or change defaults.
+
+
+ACK experiments: `udp-ack-nodelay=1` enables kcp-go's existing immediate
+ACK flush on the UDP client, without changing its server or wire format.
+The default remains unchanged. This may increase the number of small ACK
+queries and reduce batching; it is not ACK priority or an exemption from
+pacing. When stats are enabled, ack_timing_* measures first received PUSH
+to first matching explicit ACK in a successful DNS write, using a bounded
+4096-slot conv/sequence history. Includes client KCP processing and all
+local queues, excludes network and server receipt. Repeated ACKs,
+unmatched or evicted history, cumulative UNA and unacknowledged packets
+are not latency samples. Incoming observation is before queue admission.
+
+
+Queue timing research (stats only): the client records accepted datagram
+fingerprints at the DNSTT WriteTo boundary and removes them at dequeue.
+queue_timing_* reports queue residence; queue_ack_* covers ACK-only
+datagrams and queue_push_* includes PUSH even if mixed with ACK.
+dns_send_* measures dequeue to successful DNS socket write, including
+encoding and pacing. Failed sends are excluded. Identical datagrams are
+matched FIFO; overflow/unmatched counters disclose missing samples.
+kcp_output_repeat_before_udp counts repeated PUSH at the client WriteTo
+boundary before the first observed successful UDP write of that conv/sn;
+includes earlier locally discarded attempts. It does not instrument the
+KCP internal postprocessing channel, or prove that a segment was generated
+before first send. History is bounded and counts evictions. No packet
+contents are logged. No queue admission or ordering policy is changed.
+
+
+The joint-* KCP window experiments compare auto-model and auto-probe
+at send window 64, 16 and auto, with three seeded randomized blocks.
+They cover bidirectional transfers on low/high QPS and high RTT, and
+a downstream-only transfer at 256 QPS. Original server settings remain
+unchanged. Queue timing is required for every trial. This distinguishes
+the benefit of adapting KCP admission from the benefit of DNS pacing
+probes, rather than attributing both to a single combined profile.
+
+
+`udp-kcp-window=auto-delay` is an experimental alternative to auto for
+a single paced UDP resolver. It retains the same 8–64 KCP send window
+and BDP-like target, but samples the age of the oldest locally admitted
+KCP packet every 100 ms, including one held by the DNS sender awaiting
+pacing. The age budget is max(100ms, min(250ms, data_reply_EWMA/3),
+2/rate). Two consecutive excessive-age samples with at least two
+outstanding local packets cause a 25% reduction, with a 300ms cooldown
+for repeated age cuts and growth. Local drops override cooldown.
+An isolated blocked packet suppresses growth, not age-driven cuts.
+Age tracking is bounded, independent of stats, and uses the existing
+single-peer FIFO without changing queue size, admission or ordering.
+On tracking mismatch/overflow it falls back to depth control. The
+100ms update period also differs from the original 250ms auto profile,
+so an observed difference cannot be attributed solely to the age metric.
+No defaults or server settings change.
+
+The joint-* matrix now includes auto-delay alongside 64, 16 and auto
+(96 total transfers), and asserts valid queue-age tracking for every
+auto-delay session. Baseline interoperability additionally exercises
+auto-delay with diagnostics disabled.
+
+
+Field follow-up diagnostics: adaptive UDP reports matched DNS SERVFAIL,
+REFUSED, NXDOMAIN, TC, other header RCODE, invalid answer and local write
+failure separately (TC takes precedence). Unmatched parseable replies
+with a valid TXT question include duplicates, late replies and untracked
+transactions; they are not a pure late-reply count. Invalid DNS wire and
+invalid questions are not classified as matched outcomes. Header RCODE
+does not include extended EDNS RCODE. Existing success/failure decisions,
+timeout semantics and forwarding of replies remain unchanged. No
+resolver names, addresses or contents are included in these counters.
+
+
+Field-inspired synthetic experiments use the original server and a loopback
+relay capable of returning correctly correlated synthetic SERVFAIL/REFUSED
+responses instead of forwarding selected queries, or delaying a fraction of
+real server replies. They compare unpaced, model, model+auto-delay and
+probe+auto-delay in three randomized blocks. This is not a recursive DNS
+implementation or a reconstruction of any particular public resolver.
+No phone report, bridge address or actual resolver information is included.
+
+
+`poll=ack-aware` is an opt-in reactive polling experiment. It retains
+warm timer behavior and skips a reactive poll only if the entire decoded
+KCP response is ACK-only and another tracked DNS query is less than one
+second old. No KCP ACK or data packets are suppressed; PUSH, mixed,
+control and invalid datagrams retain their usual reactive poll trigger.
+The existing bounded poll tracker is used independently of stats.
+A lost outstanding query stops qualifying after one second; the normal
+timer is never deferred by this mode. This is not a guarantee of
+immediate downstream availability, and the extra tracking may cost CPU.
+`ack_poll_suppressed` counts skipped opportunities, not saved DNS
+queries (some opportunities would otherwise have been displaced by data).
+No default changes.
+
+Field feedback comparison now also pairs warm and ack-aware polling
+at model pacing with fixed64 and auto-delay KCP windows. Interactive
+scenarios use a single verified PT connection with three short responses
+(0/5/10 second waits), two 128KiB downloads and a short response after
+10 seconds, with first-byte timing. 72 single-transfer and 144
+interactive-phase measurements across six jobs. No-stats smoke coverage
+is included. The interactive test measures a local application round
+trip over DNSTT, not real HTTP/TLS or Tor exit latency.
+
+
+`udp-dns-window=bounded` is an independent opt-in admission experiment
+for paced UDP. It substitutes a recent minimum of successful data-query
+reply times (two rotating five-second buckets) for mixed reply EWMA.
+Window = clamp(ceil(1.5 * rate * base_seconds) + 4 +
+min(16, ceil(rate * 0.125)), 8, 256). The last term is a bounded
+heuristic allowance for delayed responses, not a measured server hold.
+No sample falls back to 500ms; idle samples expire on the next send.
+Data-bearing DNS replies can also be held, so the minimum is not a
+pure network RTT estimate. A small window can undershoot actual
+capacity on paths with persistent delay, and in-flight work is never
+cancelled when a window shrinks. The existing two-slot KCP reserve,
+rate policy, deadlines and early-release semantics remain unchanged.
+This is an admission window, not a universal hard outstanding limit.
+The bounded mode logs its base reply estimate separately.
+
+Bounded-window comparison: model, probe and known fixed rate each
+with model/ bounded DNS admission, plus auto-delivery with model DNS
+admission as a feedback comparator. The experimental
+`udp-qps=auto-model-no-growth-gate` profile retains the Auto-model
+window, feedback deadlines, demand checks and severe-loss cut, but
+disables the arrival-span gate for ordinary rate increases. It is an
+ablation, not a recommended replacement. All use warm polling and KCP
+auto-delay. Five scenarios x three randomized blocks x eight profiles
+(120 transfers). Fixed rate is an oracle comparator, not a proposed
+automatic algorithm. Requires window and outcome summaries and adds
+a no-stats baseline smoke test. No production defaults change.
+
+
+`udp-qps=auto-model-robust` is an opt-in growth experiment. It preserves
+ordinary Auto-model growth, loss cuts, feedback deadlines and admission.
+If the ordinary arrival-span gate blocks growth in a saturated, complete,
+lossless cohort, at least 16 recorded replies are required for fallback.
+Count only the earliest n-floor(n/8) arrivals and divide by the maximum
+of the send period and their arrival span plus one query interval.
+If this estimate reaches 80% of the current rate, allow only the smaller
+10% (+2 minimum) growth step. The ordinary 25% step still requires the
+ordinary gate. No fallback on any loss or incomplete/overflowed samples.
+Storage is opt-in and bounded to 264 timestamps per path, reset each
+cohort. This is a conservative exploration heuristic, not a proof of
+resolver capacity; delayed replies and queueing can still be ambiguous.
+The original estimator remains in use for severe-loss cuts and telemetry.
+
+The focused original-versus-fork comparison retains both default controls
+and compares model, robust, no-growth-gate, startup, probe and delivery.
+Eight scenarios, three randomized blocks, eight profiles (192 transfers),
+without optional diagnostic logging. Includes low steady capacity, late
+capacity drop and capacity recovery. Relay rate rejection counts include
+both dropped and explicit error responses; pre-change counters and actual
+change time distinguish successful early completion from a capacity change.
+No production defaults change.

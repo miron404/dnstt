@@ -1,0 +1,40 @@
+name: KCP send window and pacing
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'dnstt-client/lib/kcp_window_test.go'
+      - 'dnstt-client/lib/kcp_adaptive_window.go'
+      - 'dnstt-client/lib/kcp_queue_age.go'
+      - 'dnstt-client/lib/kcp_queue_age_test.go'
+      - 'dnstt-client/lib/resolver_scheduler.go'
+      - 'dnstt-client/lib/udp_stats.go'
+      - 'turbotunnel/kcp.go'
+      - 'tests/pt_interop.py'
+      - '.github/workflows/kcp-window.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [echo32, echo128, download32, rtt200, rtt600, rtt1000, asymmetric-loss, download600, auto-capacity-change, auto-capacity-recovery, joint-echo128, joint-echo32, joint-rtt600, joint-download]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go build -o "$RUNNER_TEMP/dnstt-client" ./dnstt-client
+      - name: Build original PT server
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/dnstt-baseline" f1b9b97a269f83bad41d2ceef291b4d2c161cd11
+          cd "$RUNNER_TEMP/dnstt-baseline"
+          go build -o "$RUNNER_TEMP/dnstt-server-baseline" ./dnstt-server
+      - name: Compare client windows at the same query rate
+        run: python3 tests/pt_interop.py --window-scenario "${{ matrix.scenario }}" --client "$RUNNER_TEMP/dnstt-client" --server "$RUNNER_TEMP/dnstt-server-baseline"

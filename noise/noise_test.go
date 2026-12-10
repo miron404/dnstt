@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/flynn/noise"
 )
@@ -151,17 +152,22 @@ func TestUnexpectedPayload(t *testing.T) {
 		defer s.Close()
 
 		// Fake a client side that sends a payload.
+		deadline := time.Now().Add(5 * time.Second)
+		_ = c.SetDeadline(deadline)
+		_ = s.SetDeadline(deadline)
+		done := make(chan error, 1)
 		go func() {
 			defer c.Close()
-			err := clientWithPayload(c)
-			if err != nil {
-				t.Fatal(err)
-			}
+			done <- clientWithPayload(c)
 		}()
 
 		server, err := NewServer(s, privkey)
 		if err == nil || err.Error() != "unexpected client payload" || server != nil {
 			t.Errorf("NewServer got (%T, %v)", server, err)
+		}
+		_ = s.Close()
+		if err := <-done; err != nil {
+			t.Fatal(err)
 		}
 	}()
 
@@ -202,17 +208,22 @@ func TestUnexpectedPayload(t *testing.T) {
 		defer c.Close()
 
 		// Fake a server side that sends a payload.
+		deadline := time.Now().Add(5 * time.Second)
+		_ = c.SetDeadline(deadline)
+		_ = s.SetDeadline(deadline)
+		done := make(chan error, 1)
 		go func() {
 			defer s.Close()
-			err := serverWithPayload(s)
-			if err != nil {
-				t.Fatal(err)
-			}
+			done <- serverWithPayload(s)
 		}()
 
 		client, err := NewClient(c, pubkey)
 		if err == nil || err.Error() != "unexpected server payload" || client != nil {
 			t.Errorf("NewClient got (%T, %v)", client, err)
+		}
+		_ = c.Close()
+		if err := <-done; err != nil {
+			t.Fatal(err)
 		}
 	}()
 }

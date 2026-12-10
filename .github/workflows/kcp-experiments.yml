@@ -1,0 +1,26 @@
+name: KCP profile experiments
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'dnstt-server/udp_integration_test.go'
+      - 'turbotunnel/kcp.go'
+      - '.github/workflows/kcp-experiments.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Compare profiles over synthetic UDP links
+        env:
+          DNSTT_KCP_EXPERIMENT: "1"
+        run: go test -v -count=3 -run '^TestUDPTransportKCPProfiles$' ./dnstt-server

@@ -1,0 +1,44 @@
+name: Automatic pacing experiments
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'dnstt-client/lib/resolver_auto_rate.go'
+      - 'dnstt-client/lib/resolver_model.go'
+      - 'dnstt-client/lib/resolver_continuous.go'
+      - 'dnstt-client/lib/resolver_probe.go'
+      - 'dnstt-client/lib/resolver_pacing.go'
+      - 'dnstt-client/lib/resolver_scheduler.go'
+      - 'dnstt-client/lib/udp_multi.go'
+      - 'dnstt-client/lib/dns.go'
+      - 'tests/pt_interop.py'
+      - '.github/workflows/auto-pacing.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [asymmetric, rate-change, isolated-loss]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build current PT client
+        run: go build -o "$RUNNER_TEMP/dnstt-client" ./dnstt-client
+      - name: Build original PT server
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/dnstt-baseline" f1b9b97a269f83bad41d2ceef291b4d2c161cd11
+          cd "$RUNNER_TEMP/dnstt-baseline"
+          go build -o "$RUNNER_TEMP/dnstt-server-baseline" ./dnstt-server
+      - name: Compare unpaced, fixed and automatic pacing
+        run: python3 tests/pt_interop.py --auto-pacing-scenario "${{ matrix.scenario }}" --client "$RUNNER_TEMP/dnstt-client" --server "$RUNNER_TEMP/dnstt-server-baseline"

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"www.bamsoftware.com/git/dnstt.git/dns"
@@ -57,11 +58,20 @@ var base32Encoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 // be correlated. When sending a query, we generate a random ID, and when
 // receiving a response, we ignore the ID.
 type DNSPacketConn struct {
-	clientID turbotunnel.ClientID
-	domain   dns.Name
+	clientID  turbotunnel.ClientID
+	domain    dns.Name
+	transport net.PacketConn
+	closeOnce sync.Once
+	closeErr  error
+	workers   sync.WaitGroup
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
-	pollChan chan struct{}
+	pollChan   chan struct{}
+	pollMode   PollMode
+	pollWindow *pollWindow
+	peer       net.Addr
+	stats      *udpSessionStats
+	queueAge   *outgoingAge
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -73,27 +83,112 @@ type DNSPacketConn struct {
 // messages encoded by DNSPacketConn. addr is the address to be passed to
 // transport.WriteTo whenever a message needs to be sent.
 func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name) *DNSPacketConn {
+	return NewDNSPacketConnWithPolling(transport, addr, domain, PollLegacy)
+}
+
+// NewDNSPacketConnWithPolling selects a client-side polling schedule without
+// changing the DNS wire format or requiring an updated server.
+func NewDNSPacketConnWithPolling(transport net.PacketConn, addr net.Addr, domain dns.Name, mode PollMode) *DNSPacketConn {
+	return newDNSPacketConn(transport, addr, domain, mode, false)
+}
+
+func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, mode PollMode, stats bool) *DNSPacketConn {
+	return newDNSPacketConnWithQueueAge(transport, addr, domain, mode, stats, false)
+}
+
+func newDNSPacketConnWithQueueAge(transport net.PacketConn, addr net.Addr, domain dns.Name, mode PollMode, stats, trackAge bool) *DNSPacketConn {
 	// Generate a new random ClientID.
 	clientID := turbotunnel.NewClientID()
 	c := &DNSPacketConn{
 		clientID:        clientID,
+		transport:       transport,
 		domain:          domain,
 		pollChan:        make(chan struct{}, pollLimit),
+		pollMode:        mode,
+		peer:            addr,
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(clientID, 0),
 	}
+	if trackAge {
+		c.queueAge = new(outgoingAge)
+	}
+	if stats {
+		c.stats = &udpSessionStats{started: time.Now()}
+		if multi, ok := transport.(*multiUDPConn); ok && multi.adaptive != nil {
+			multi.adaptive.enableShadow()
+		}
+	}
+	if mode == PollInFlight || mode == PollACKAware {
+		c.pollWindow = newPollWindow()
+	}
+	c.workers.Add(2)
 	go func() {
+		defer c.workers.Done()
+		defer c.Close()
 		err := c.recvLoop(transport)
 		if err != nil {
-			log.Printf("recvLoop: %v", err)
+			select {
+			case <-c.Done():
+			default:
+				log.Printf("recvLoop: %v", err)
+			}
 		}
 	}()
 	go func() {
+		defer c.workers.Done()
+		defer c.Close()
 		err := c.sendLoop(transport, addr)
 		if err != nil {
 			log.Printf("sendLoop: %v", err)
 		}
 	}()
 	return c
+}
+
+// WriteTo is the KCP-to-DNSTT boundary. With diagnostics enabled, record
+// queue admission under the same lock used by the dequeue observer, so a
+// fast consumer cannot race ahead of the accepted-packet record.
+func (c *DNSPacketConn) WriteTo(p []byte, addr net.Addr) (int,error) {
+	age:=c.queueAge
+	// Only the managed client's single peer FIFO is age-tracked.
+	if age!=nil && addr==c.peer && len(p)>0 {
+		age.mu.Lock()
+		defer age.mu.Unlock()
+	} else {
+		age=nil
+	}
+	if c.stats==nil && age==nil {
+		return c.QueuePacketConn.WriteTo(p,addr)
+	}
+	var s *queueTimingStats
+	if c.stats!=nil {
+		s=&c.stats.queueTiming
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
+	now:=time.Now()
+	if s!=nil {
+		s.output(now,p)
+	}
+	n,err,accepted:=c.QueuePacketConn.WriteToWithResult(p,addr)
+	if accepted {
+		if s!=nil {
+			s.enqueue(now,p)
+		}
+		if age!=nil {
+			age.enqueue(now)
+		}
+	}
+	return n,err
+}
+
+// Close stops polling, unblocks packet readers, and closes the owned transport.
+// Either worker can call Close, so it must not wait for workers here.
+func (c *DNSPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		_ = c.QueuePacketConn.Close()
+		c.closeErr = c.transport.Close()
+	})
+	return c.closeErr
 }
 
 // dnsResponsePayload extracts the downstream payload of a DNS response, encoded
@@ -190,11 +285,29 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			return err
 		}
 
+		if c.stats != nil {
+			c.stats.replies.Add(1)
+			c.stats.replyWireBytes.Add(uint64(n))
+		}
+
 		// Got a response. Try to parse it as a DNS message.
 		resp, err := dns.MessageFromWireFormat(buf[:n])
 		if err != nil {
+			if c.stats != nil {
+				c.stats.parseErrors.Add(1)
+			}
 			log.Printf("MessageFromWireFormat: %v", err)
 			continue
+		}
+
+		// Transaction matching is only a scheduling hint. DNSTT/KCP still
+		// receives the original payload, even for an unmatched response.
+		if c.pollWindow != nil && addr != nil && c.peer != nil &&
+			addr.Network() == c.peer.Network() && addr.String() == c.peer.String() &&
+			resp.Flags&0x8000 != 0 {
+			if key, ok := messageQueryKey(&resp); ok {
+				c.pollWindow.finish(key)
+			}
 		}
 
 		payload := dnsResponsePayload(&resp, c.domain)
@@ -202,12 +315,23 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// Pull out the packets contained in the payload.
 		r := bytes.NewReader(payload)
 		anyPacket := false
+		var replyClass kcpPacketClass
 		for {
 			p, err := nextPacket(r)
 			if err != nil {
+				if err != io.EOF {
+					replyClass |= kcpClassInvalid
+				}
 				break
 			}
 			anyPacket = true
+			if c.stats != nil {
+				c.stats.kcpReceivedBytes.Add(uint64(len(p)))
+				replyClass |= c.stats.kcpReceiveWire.observe(p)
+				c.stats.ackTiming.received(time.Now(), p)
+			} else if c.pollMode==PollACKAware {
+				replyClass |= classifyKCPPacket(p)
+			}
 			c.QueuePacketConn.QueueIncoming(p, addr)
 		}
 
@@ -215,7 +339,17 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// to poll immediately. ACKs on received data will effectively
 		// serve as another stream of polls whose rate is proportional
 		// to the rate of incoming packets.
+		if c.stats != nil {
+			c.stats.recordReplyComposition(replyClass, len(payload))
+			if !anyPacket {
+				c.stats.noPacketReplies.Add(1)
+			}
+		}
 		if anyPacket {
+			if c.pollMode==PollACKAware && c.pollWindow.suppressACKPoll(time.Now(),replyClass) {
+				if c.stats!=nil { c.stats.ackPollSuppressed.Add(1) }
+				continue
+			}
 			select {
 			case c.pollChan <- struct{}{}:
 			default:
@@ -275,11 +409,11 @@ func chunks(p []byte, n int) [][]byte {
 //  5. Append the domain.
 //
 //     ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq.t.example.com
-func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) error {
+func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) (time.Duration, error) {
 	var decoded []byte
 	{
 		if len(p) >= 224 {
-			return fmt.Errorf("too long")
+			return 0, fmt.Errorf("too long")
 		}
 		var buf bytes.Buffer
 		// ClientID
@@ -306,7 +440,7 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	labels = append(labels, c.domain...)
 	name, err := dns.NewName(labels)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var id uint16
@@ -334,37 +468,90 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	}
 	buf, err := query.WireFormat()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	_, err = transport.WriteTo(buf, addr)
-	return err
+	var key resolverQueryKey
+	tracked := false
+	var beforeWrite func()
+	if c.pollWindow != nil {
+		if k, ok := messageQueryKey(query); ok {
+			key = k
+			beforeWrite = func() { tracked = c.pollWindow.start(time.Now(), key) }
+		}
+	}
+	var written int
+	var retry time.Duration
+	if multi, ok := transport.(*multiUDPConn); ok {
+		written, err, retry = multi.writeDNSQuery(buf, query, len(p) == 0, beforeWrite)
+	} else {
+		if beforeWrite != nil {
+			beforeWrite()
+		}
+		written, err = transport.WriteTo(buf, addr)
+	}
+	if retry > 0 {
+		return retry, nil
+	}
+	if c.stats != nil {
+		c.stats.recordSend(len(p), written, err)
+		if err == nil && len(p) > 0 {
+			c.stats.kcpWire.observe(p)
+			now:=time.Now()
+			c.stats.ackTiming.sent(now,p)
+			c.stats.queueTiming.sent(now,p)
+		}
+	}
+	if err != nil && tracked {
+		c.pollWindow.finish(key)
+	}
+	return 0, err
 }
 
 // sendLoop takes packets that have been written using c.WriteTo, and sends them
 // on the network using send. It also does polling with empty packets when
 // requested by pollChan or after a timeout.
 func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error {
-	pollDelay := initPollDelay
-	pollTimer := time.NewTimer(pollDelay)
+	schedule := newPollSchedule(c.pollMode, time.Now())
+	pollTimer := time.NewTimer(schedule.delay)
+	defer pollTimer.Stop()
+	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
+	multi, isMulti := transport.(*multiUDPConn)
+	paced := isMulti && multi.isPaced()
+	var retryPending, retryWasTimer bool
 	for {
+		select {
+		case <-c.Done():
+			return nil
+		default:
+		}
 		var p []byte
-		outgoing := c.QueuePacketConn.OutgoingQueue(addr)
-		pollTimerExpired := false
+		timerFired := false
 		// Prioritize sending an actual data packet from outgoing. Only
 		// consider a poll when outgoing is empty.
 		select {
 		case p = <-outgoing:
 		default:
 			select {
+			case <-c.Done():
+				return nil
 			case p = <-outgoing:
 			case <-c.pollChan:
 			case <-pollTimer.C:
-				pollTimerExpired = true
+				timerFired = true
 			}
 		}
 
+		// A deferred reactive poll is not a timer-driven idle poll.
+		pollTimerExpired := timerFired && (!retryPending || retryWasTimer)
+		retryPending = false
 		if len(p) > 0 {
+			if c.queueAge!=nil {
+				c.queueAge.dequeue()
+			}
+			if c.stats!=nil {
+				c.stats.queueTiming.dequeue(time.Now(),p)
+			}
 			// A data-carrying packet displaces one pending poll
 			// opportunity, if any.
 			select {
@@ -373,30 +560,62 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			}
 		}
 
-		if pollTimerExpired {
-			// We're polling because it's been a while since we last
-			// polled. Increase the poll delay.
-			pollDelay = time.Duration(float64(pollDelay) * pollDelayMultiplier)
-			if pollDelay > maxPollDelay {
-				pollDelay = maxPollDelay
+		if pollTimerExpired && c.pollMode == PollInFlight && c.pollWindow != nil {
+			if delay := c.pollWindow.deferFor(time.Now()); delay > 0 {
+				// Don't back off or create a new empty query yet: a fresh
+				// outstanding request may already carry the downstream data.
+				if c.stats != nil {
+					c.stats.deferredPolls.Add(1)
+				}
+				pollTimer.Reset(delay)
+				continue
 			}
-		} else {
-			// We're sending an actual data packet, or we're polling
-			// in response to a received packet. Reset the poll
-			// delay to initial.
-			if !pollTimer.Stop() {
-				<-pollTimer.C
-			}
-			pollDelay = initPollDelay
 		}
-		pollTimer.Reset(pollDelay)
+		if !timerFired && !pollTimer.Stop() {
+			// A legacy asynchronous timer may have a buffered tick.
+			select {
+			case <-pollTimer.C:
+			default:
+			}
+		}
+		if !paced {
+			pollTimer.Reset(schedule.next(time.Now(), pollTimerExpired))
+		}
 
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
 		// trying to send more than one packet per query.
-		err := c.send(transport, p, addr)
+		select {
+		case <-c.Done():
+			return nil
+		default:
+		}
+		retry, err := c.send(transport, p, addr)
+		if len(p)>0 && c.queueAge!=nil {
+			c.queueAge.finish()
+		}
+		if retry > 0 {
+			// Don't hold the send loop waiting for an empty poll.
+			// KCP packets may use the next query opportunity instead.
+			retryPending, retryWasTimer = true, pollTimerExpired
+			if c.stats != nil {
+				c.stats.pacedPollDeferrals.Add(1)
+			}
+			pollTimer.Reset(retry)
+			continue
+		}
+		if paced {
+			// The idle clock starts at the actual send, not before a
+			// potentially long wait for a pacing token.
+			pollTimer.Reset(schedule.next(time.Now(), pollTimerExpired))
+		}
 		if err != nil {
-			log.Printf("send: %v", err)
+			select {
+			case <-c.Done():
+				return nil
+			default:
+				log.Printf("send: %v", err)
+			}
 			continue
 		}
 	}

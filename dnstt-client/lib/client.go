@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -129,7 +131,7 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 		if err != nil {
 			//goland:noinspection GoDeprecation
 			var netErr net.Error
-			if errors.As(netErr, &err) && netErr.Temporary() {
+			if errors.As(err, &netErr) && netErr.Temporary() {
 				continue
 			}
 
@@ -149,17 +151,13 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			var remoteAddr net.Addr
 			var pconn net.PacketConn
 			var err error
-
-			// Threads might be blocked waiting for network I/O.
-			// We close the underlying connection, therefore, so the blocks can
-			// resolve and the groutine can come to an end and unwind.
-			go func() {
-				<-shutdown
-
-				if pconn != nil {
-					_ = pconn.Close()
-				}
-			}()
+			pollMode := PollLegacy
+			udpStats := false
+			var statsInterval time.Duration
+			kcpSendWindow := turbotunnel.QueueSize / 2
+			autoKCPWindow := false
+			delayKCPWindow := false
+			ackNoDelay := false
 
 			if arg, ok := local.Req.Args.Get("doh"); ok {
 				remoteAddr = turbotunnel.DummyAddr{}
@@ -191,9 +189,86 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				pconn, err = NewTLSPacketConn(arg, dialTLSContext)
 
 			} else if arg, ok := local.Req.Args.Get("udp"); ok {
-				remoteAddr, err = net.ResolveUDPAddr("udp", arg)
-				if err == nil {
-					pconn, err = net.ListenUDP("udp", nil)
+				if value, present := local.Req.Args.Get("udp-ack-nodelay"); present {
+					switch value {
+					case "0":
+					case "1":
+						ackNoDelay = true
+					default:
+						log.Print("udp-ack-nodelay must be 0 or 1")
+						_ = local.Reject()
+						return
+					}
+				}
+				if value, ok := local.Req.Args.Get("poll"); ok {
+					pollMode, err = ParsePollMode(value)
+					if err != nil {
+						log.Printf("poll option: %v", err)
+						_ = local.Reject()
+						return
+					}
+				}
+				if value, ok := local.Req.Args.Get("udp-stats"); ok {
+					switch value {
+					case "0":
+					case "1":
+						udpStats = true
+					default:
+						log.Print("udp-stats must be 0 or 1")
+						_ = local.Reject()
+						return
+					}
+				}
+				if value, ok := local.Req.Args.Get("udp-stats-interval"); ok {
+					statsInterval, err = time.ParseDuration(value)
+					if err != nil || statsInterval < time.Second || statsInterval > time.Minute {
+						log.Print("udp-stats-interval must be between 1s and 1m")
+						_ = local.Reject()
+						return
+					}
+					udpStats = true
+				}
+				if value, ok := local.Req.Args.Get("udp-kcp-window"); ok {
+					if value == "auto" || value == "auto-delay" {
+						autoKCPWindow = true
+						delayKCPWindow = value == "auto-delay"
+						kcpSendWindow = initialAdaptiveWindow
+					} else {
+						kcpSendWindow, err = parseKCPSendWindow(value)
+						if err != nil {
+							log.Print(err)
+							_ = local.Reject()
+							return
+						}
+					}
+				}
+				policy, _ := local.Req.Args.Get("udp-policy")
+				switch policy {
+				case "", "round-robin", "adaptive":
+				default:
+					log.Printf("unknown udp-policy %q", policy)
+					_ = local.Reject()
+					return
+				}
+				if rate, ok := local.Req.Args.Get("udp-qps"); ok {
+					if policy != "adaptive" {
+						log.Print("udp-qps requires udp-policy=adaptive")
+						_ = local.Reject()
+						return
+					}
+					remoteAddr = turbotunnel.DummyAddr{}
+					pconn, err = newPacedUDPConn(arg, rate)
+				} else if policy == "adaptive" {
+					remoteAddr = turbotunnel.DummyAddr{}
+					pconn, err = newAdaptiveUDPConn(arg)
+				} else if strings.Contains(arg, ",") {
+					remoteAddr = turbotunnel.DummyAddr{}
+					pconn, err = newMultiUDPConn(arg)
+				} else {
+					remoteAddr, err = net.ResolveUDPAddr("udp", arg)
+					if err == nil {
+						pconn, err = net.ListenUDP("udp", nil)
+					}
 				}
 			}
 
@@ -202,11 +277,38 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				_ = local.Reject()
 				return
 			}
+			// Release the transport on all early returns (including invalid
+			// bridge arguments). Once wrapped, DNSPacketConn owns it.
+			if pconn != nil {
+				defer func() { _ = pconn.Close() }()
+			}
 
 			if remoteAddr == nil || pconn == nil {
 				log.Printf("Missing DNS server. Use 'doh', 'dot' or 'udp' argument to provide one!")
 				_ = local.Reject()
 				return
+			}
+
+			if value, present := local.Req.Args.Get("udp-dns-window"); present {
+				multi, ok := pconn.(*multiUDPConn)
+				if !ok || !multi.isPaced() {
+					log.Print("udp-dns-window requires paced UDP")
+					_ = local.Reject()
+					return
+				}
+				if err := multi.adaptive.configureDNSWindow(value); err != nil {
+					log.Print(err)
+					_ = local.Reject()
+					return
+				}
+			}
+			if autoKCPWindow {
+				multi, ok := pconn.(*multiUDPConn)
+				if !ok || !multi.isPaced() || len(multi.resolvers) != 1 {
+					log.Print("udp-kcp-window=auto requires a single paced UDP resolver")
+					_ = local.Reject()
+					return
+				}
 			}
 
 			if arg, ok := local.Req.Args.Get("pubkey"); ok {
@@ -247,10 +349,23 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 			}
 			log.Printf("effective MTU %d", mtu)
 
-			pconn = NewDNSPacketConn(pconn, remoteAddr, domain)
+			dnsConn := newDNSPacketConnWithQueueAge(pconn, remoteAddr, domain, pollMode, udpStats, delayKCPWindow)
+			pconn = dnsConn
+			if udpStats {
+				defer dnsConn.logUDPStats()
+			}
 
-			defer func() {
-				_ = pconn.Close()
+			// Capture immutable connections. Stop the watcher when this
+			// SOCKS handler exits, rather than leaking it until PT shutdown.
+			handlerDone := make(chan struct{})
+			defer close(handlerDone)
+			go func() {
+				select {
+				case <-shutdown:
+					_ = local.Close()
+					_ = dnsConn.Close()
+				case <-handlerDone:
+				}
 			}()
 
 			// Open a KCP conn on the PacketConn.
@@ -269,23 +384,30 @@ func AcceptLoop(ln *pt.SocksListener, utlsClientHelloID *utls.ClientHelloID, shu
 				_ = conn.Close()
 			}()
 
-			// Permit coalescing the payloads of consecutive sends.
-			conn.SetStreamMode(true)
-			// Disable the dynamic congestion window (limit only by the maximum of
-			// local and remote static windows).
-			conn.SetNoDelay(
-				0, // default nodelay
-				0, // default interval
-				0, // default resend
-				1, // nc=1 => congestion window off
-			)
-			conn.SetWindowSize(turbotunnel.QueueSize/2, turbotunnel.QueueSize/2)
-			if rc := conn.SetMtu(mtu); !rc {
+			if rc := turbotunnel.ConfigureKCP(conn, mtu); !rc {
 				log.Printf("Could not set MTU %d: %v", mtu, rc)
 
 				_ = local.Reject()
 
 				return
+			}
+
+			if ackNoDelay {
+				conn.SetACKNoDelay(true)
+			}
+			if kcpSendWindow != turbotunnel.QueueSize/2 {
+				conn.SetWindowSize(kcpSendWindow, turbotunnel.QueueSize/2)
+			}
+			if dnsConn.stats != nil {
+				dnsConn.stats.kcpWindow.Store(int32(kcpSendWindow))
+			}
+			if autoKCPWindow {
+				stopWindow := dnsConn.startAdaptiveKCPWindow(conn)
+				defer stopWindow()
+			}
+			if statsInterval > 0 {
+				stopStats := dnsConn.startUDPSampling(conn, statsInterval)
+				defer stopStats()
 			}
 
 			// Put a Noise channel on top of the KCP conn.
@@ -388,7 +510,11 @@ func Start(listenAddr string, utlsClientHelloID *utls.ClientHelloID) {
 				break
 			}
 
-			go AcceptLoop(ln, utlsClientHelloID, shutdown, &wg)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				AcceptLoop(ln, utlsClientHelloID, shutdown, &wg)
+			}()
 
 			pt.Cmethod(methodName, ln.Version(), ln.Addr())
 			listeners = append(listeners, ln)
@@ -431,4 +557,12 @@ func Start(listenAddr string, utlsClientHelloID *utls.ClientHelloID) {
 func Stop() {
 	log.Println("synthesizing SIGTERM because of explicit Stop call")
 	sigChan <- syscall.SIGTERM
+}
+
+func parseKCPSendWindow(value string) (int, error) {
+	window, err := strconv.Atoi(value)
+	if err != nil || window < 8 || window > turbotunnel.QueueSize/2 {
+		return 0, fmt.Errorf("udp-kcp-window must be an integer between 8 and %d", turbotunnel.QueueSize/2)
+	}
+	return window, nil
 }

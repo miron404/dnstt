@@ -40,6 +40,9 @@ type QueuePacketConn struct {
 	closed    chan struct{}
 	// What error to return when the QueuePacketConn is closed.
 	err atomic.Value
+	incomingDropped atomic.Uint64
+	outgoingDropped atomic.Uint64
+	outgoingPeak atomic.Uint64
 }
 
 // NewQueuePacketConn makes a new QueuePacketConn, set to track recent peers
@@ -69,6 +72,7 @@ func (c *QueuePacketConn) QueueIncoming(p []byte, addr net.Addr) {
 	case c.recvQueue <- taggedPacket{buf, addr}:
 	default:
 		// Drop the incoming packet if the receive queue is full.
+		c.incomingDropped.Add(1)
 	}
 }
 
@@ -111,21 +115,45 @@ func (c *QueuePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 // WriteTo queues an outgoing packet for the given address. The queue can later
 // be retrieved using the OutgoingQueue method.
 func (c *QueuePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n,err,_:=c.WriteToWithResult(p,addr)
+	return n,err
+}
+
+// WriteToWithResult preserves WriteTo semantics but also reports whether
+// the outgoing queue accepted the packet. Diagnostics must not infer
+// admission from the successful net.PacketConn write alone.
+func (c *QueuePacketConn) WriteToWithResult(p []byte, addr net.Addr) (int, error, bool) {
 	select {
 	case <-c.closed:
-		return 0, &net.OpError{Op: "write", Net: c.LocalAddr().Network(), Addr: c.LocalAddr(), Err: c.err.Load().(error)}
+		return 0, &net.OpError{Op: "write", Net: c.LocalAddr().Network(), Addr: c.LocalAddr(), Err: c.err.Load().(error)}, false
 	default:
 	}
 	// Copy the slice so that the caller may reuse it.
 	buf := make([]byte, len(p))
 	copy(buf, p)
-	select {
-	case c.remotes.SendQueue(addr) <- buf:
-		return len(buf), nil
-	default:
-		// Drop the outgoing packet if the send queue is full.
-		return len(buf), nil
+	accepted, depth := c.remotes.enqueue(addr, buf)
+	if !accepted {
+		c.outgoingDropped.Add(1)
 	}
+	for old := c.outgoingPeak.Load(); uint64(depth) > old; old = c.outgoingPeak.Load() {
+		if c.outgoingPeak.CompareAndSwap(old, uint64(depth)) {
+			break
+		}
+	}
+	return len(buf), nil, accepted
+}
+
+// OutgoingQueueDepth returns the current peer queue depth and the highest
+// observed depth at enqueue time across this connection. The depth is an
+// observation, not a reservation. For the client there is only one peer.
+func (c *QueuePacketConn) OutgoingQueueDepth(addr net.Addr) (int, uint64) {
+	return len(c.OutgoingQueue(addr)), c.outgoingPeak.Load()
+}
+
+// QueueDrops reports packets discarded because the local incoming or
+// outgoing queue was full. It excludes network loss and shutdown.
+func (c *QueuePacketConn) QueueDrops() (incoming, outgoing uint64) {
+	return c.incomingDropped.Load(), c.outgoingDropped.Load()
 }
 
 // closeWithError unblocks pending operations and makes future operations fail
@@ -153,6 +181,9 @@ func (c *QueuePacketConn) closeWithError(err error) error {
 func (c *QueuePacketConn) Close() error {
 	return c.closeWithError(nil)
 }
+
+// Done is closed when the packet connection is closed.
+func (c *QueuePacketConn) Done() <-chan struct{} { return c.closed }
 
 // LocalAddr returns the localAddr value that was passed to NewQueuePacketConn.
 func (c *QueuePacketConn) LocalAddr() net.Addr { return c.localAddr }
