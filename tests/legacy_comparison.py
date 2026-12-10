@@ -27,10 +27,17 @@ SCENARIOS = {
     "capacity-drop": ({"rate": 128, "rate_after": 32, "change_after": 3,
                        "burst": 8, "delay": 0.04, "limit_rcode": 2,
                        "tail_every": 9, "tail_delay": 0.8}, True, 512*1024),
+    "low32-tail": ({"rate": 32, "burst": 8, "delay": 0.04, "limit_rcode": 2,
+                    "tail_every": 9, "tail_delay": 0.8}, True, 256*1024),
+    "late-drop": ({"rate": 128, "rate_after": 32, "change_after": 8,
+                   "burst": 8, "delay": 0.04, "limit_rcode": 2}, True, 1024*1024),
+    "capacity-rise": ({"rate": 32, "rate_after": 128, "change_after": 5,
+                       "burst": 8, "delay": 0.04, "limit_rcode": 2,
+                       "tail_every": 9, "tail_delay": 0.8}, True, 512*1024),
 }
 
 
-def profiles(scenario, rate):
+def profiles(scenario, rate, focused=False):
     out = [
         ("original-legacy", "original", ""),
         ("fork-legacy", "fork", ""),
@@ -40,6 +47,14 @@ def profiles(scenario, rate):
         out.append((profile + "-" + window, "fork",
                     f"udp-policy=adaptive;poll=warm;udp-qps={profile};"
                     f"udp-kcp-window=auto-delay;udp-dns-window={window}"))
+    if focused:
+        # Keep identical original/default controls and isolate the candidate
+        # against previous controllers, including the existing fast startup.
+        out.pop()  # unpaced is covered by the original broad comparison
+        for profile in ("auto-model", "auto-model-robust", "auto-model-no-growth-gate",
+                        "auto-startup", "auto-probe", "auto-delivery"):
+            add(profile, "model")
+        return out
     for profile in ("auto-model", "auto-probe", "auto-delivery", "auto-model-no-growth-gate"):
         add(profile, "model")
     if scenario != "capacity-drop":
@@ -65,9 +80,10 @@ def main():
     parser.add_argument("--original-client", required=True, type=Path)
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--scenario", required=True, choices=SCENARIOS)
+    parser.add_argument("--focused", action="store_true")
     args = parser.parse_args()
     relay, download, size = SCENARIOS[args.scenario]
-    candidates = profiles(args.scenario, relay["rate"])
+    candidates = profiles(args.scenario, relay["rate"], args.focused)
     failures = []
     completed = 0
     with tempfile.TemporaryDirectory(prefix="dnstt-legacy-") as directory:

@@ -103,6 +103,15 @@ func (s *resolverScheduler) configureModelGrowthAblation(now time.Time) {
 	}
 }
 
+func (s *resolverScheduler) configureRobustGrowthPacing(now time.Time) {
+	s.configureModelPacing(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.autoRate {
+		s.autoRate[i].robustGrowth = true
+	}
+}
+
 func (s *resolverScheduler) configureStartupPacing(now time.Time) {
 	s.configureModelPacing(now)
 	s.mu.Lock()

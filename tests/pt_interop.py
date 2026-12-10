@@ -99,6 +99,10 @@ class Relay:
         self.delay = delay
         self.reply_delay = delay if reply_delay is None else reply_delay
         self.rate_drops = 0
+        self.rate_rejections = 0
+        self.change_elapsed = None
+        self.pre_change_queries = 0
+        self.pre_change_rejections = 0
         self.random_drops = 0
         self.drop_every = drop_every
         self.rate_after = rate_after
@@ -132,6 +136,9 @@ class Relay:
         if self.first_query is None:
             self.first_query = now
         if self.rate_after is not None and now - self.first_query >= self.change_after:
+            self.change_elapsed = now - self.first_query
+            self.pre_change_queries = self.queries - 1
+            self.pre_change_rejections = self.rate_rejections
             self.rate = self.rate_after
             self.rate_after = None
         if self.drop_every and self.queries % self.drop_every == 0:
@@ -143,6 +150,7 @@ class Relay:
         self.refill = now
         if self.tokens < 1:
             self.rate_rejected = True
+            self.rate_rejections += 1
             if not self.limit_rcode:
                 self.rate_drops += 1
             return False
@@ -340,7 +348,10 @@ def run_case(socks_address, pubkey, server_address, label, options, dead_first, 
             f"relay_replies={a.replies},{b.replies} "
             f"rate_drops={a.rate_drops},{b.rate_drops} "
             f"other_drops={a.random_drops},{b.random_drops} bytes={size+4 if download else 2*size} "
-            f"synthetic_errors={a.synthetic_errors},{b.synthetic_errors} delayed_replies={a.delayed_replies},{b.delayed_replies}", flush=True,
+            f"synthetic_errors={a.synthetic_errors},{b.synthetic_errors} delayed_replies={a.delayed_replies},{b.delayed_replies} "
+            f"rate_rejections={a.rate_rejections},{b.rate_rejections} "
+            f"change_elapsed={a.change_elapsed} pre_change_queries={a.pre_change_queries} "
+            f"pre_change_rejections={a.pre_change_rejections}", flush=True,
         )
 
 

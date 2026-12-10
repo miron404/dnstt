@@ -2,6 +2,7 @@ package dnstt_client
 
 import (
 	"math"
+	"sort"
 	"time"
 )
 
@@ -23,6 +24,9 @@ type autoRateController struct {
 	model bool
 	// Experiment only: bypass the arrival-span growth gate, not loss feedback.
 	ignoreGrowthGate bool
+	// Opt-in fallback for complete, lossless cohorts only.
+	robustGrowth bool
+	replyTimes []time.Time
 	startup bool
 	firstReply, lastReply time.Time
 	deliveryQPS float64
@@ -68,6 +72,25 @@ func (a *autoRateController) recordReplyTime(now time.Time) {
 		a.firstReply = now
 	}
 	a.lastReply = now
+	if a.robustGrowth && len(a.replyTimes) < autoMaxQPS+8 {
+		a.replyTimes = append(a.replyTimes, now)
+	}
+}
+
+// Count only the earliest seven eighths of successful arrivals, not
+// the entire cohort. Cap the estimate using the send period to avoid
+// rewarding compressed responses. An incomplete sample cannot enable
+// fallback growth. Used only after a complete lossless cohort.
+func (a *autoRateController) prefixDeliveryRate(rate, period float64) float64 {
+	n := len(a.replyTimes)
+	if n < 16 || n != a.sent || a.lost != 0 || a.completed != a.sent {
+		return 0
+	}
+	sort.Slice(a.replyTimes, func(i, j int) bool {
+		return a.replyTimes[i].Before(a.replyTimes[j])
+	})
+	keep := n - n/8
+	return cohortDeliveryRateForPeriod(keep, a.replyTimes[0], a.replyTimes[keep-1], rate, period)
 }
 
 func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
@@ -110,6 +133,10 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 		case loss <= 0.05 && saturated:
 			if !wasStartup && (!a.model || a.ignoreGrowthGate || a.deliveryQPS >= 0.70*rate) {
 				rate = min(autoMaxQPS, max(rate+4, math.Ceil(rate*1.25)))
+			} else if !wasStartup && a.robustGrowth && loss == 0 && a.prefixDeliveryRate(rate, period) >= 0.80*rate {
+				// Evidence for limited exploration, not proof of capacity.
+				// Retain the original gate for full growth and any losses.
+				rate = min(autoMaxQPS, max(rate+2, math.Ceil(rate*1.10)))
 			}
 		case a.delivery && loss <= 0.10 && saturated:
 			// Modest independent loss need not prevent all exploration.
@@ -131,6 +158,7 @@ func (a *autoRateController) adjust(now time.Time, b *resolverBucket) {
 	a.started = time.Time{}
 	a.sent, a.completed, a.lost = 0, 0, 0
 	a.firstReply, a.lastReply = time.Time{}, time.Time{}
+	a.replyTimes = a.replyTimes[:0]
 }
 
 func (s *resolverScheduler) configureAutoPacing(now time.Time, delivery bool) {

@@ -808,3 +808,27 @@ auto-delay. Five scenarios x three randomized blocks x eight profiles
 (120 transfers). Fixed rate is an oracle comparator, not a proposed
 automatic algorithm. Requires window and outcome summaries and adds
 a no-stats baseline smoke test. No production defaults change.
+
+
+`udp-qps=auto-model-robust` is an opt-in growth experiment. It preserves
+ordinary Auto-model growth, loss cuts, feedback deadlines and admission.
+If the ordinary arrival-span gate blocks growth in a saturated, complete,
+lossless cohort, at least 16 recorded replies are required for fallback.
+Count only the earliest n-floor(n/8) arrivals and divide by the maximum
+of the send period and their arrival span plus one query interval.
+If this estimate reaches 80% of the current rate, allow only the smaller
+10% (+2 minimum) growth step. The ordinary 25% step still requires the
+ordinary gate. No fallback on any loss or incomplete/overflowed samples.
+Storage is opt-in and bounded to 264 timestamps per path, reset each
+cohort. This is a conservative exploration heuristic, not a proof of
+resolver capacity; delayed replies and queueing can still be ambiguous.
+The original estimator remains in use for severe-loss cuts and telemetry.
+
+The focused original-versus-fork comparison retains both default controls
+and compares model, robust, no-growth-gate, startup, probe and delivery.
+Eight scenarios, three randomized blocks, eight profiles (192 transfers),
+without optional diagnostic logging. Includes low steady capacity, late
+capacity drop and capacity recovery. Relay rate rejection counts include
+both dropped and explicit error responses; pre-change counters and actual
+change time distinguish successful early completion from a capacity change.
+No production defaults change.

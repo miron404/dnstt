@@ -119,6 +119,10 @@ func newPacedUDPConn(spec, rateSpec string) (*multiUDPConn, error) {
 		c.adaptive.configureStartupPacing(time.Now())
 		return c, nil
 	}
+	if rateSpec == "auto-model-robust" {
+		c.adaptive.configureRobustGrowthPacing(time.Now())
+		return c, nil
+	}
 	if rateSpec == "auto-model-no-growth-gate" {
 		c.adaptive.configureModelGrowthAblation(time.Now())
 		return c, nil
